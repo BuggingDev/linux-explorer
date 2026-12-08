@@ -1,10 +1,32 @@
 #include "ComputerModel.h"
 #include "DriveLabel.h"
+#include "Win7Format.h"
 
 #include <KFilePlacesModel>
 #include <KIO/FileSystemFreeSpaceJob>
 
+#include <Solid/Camera>
+#include <Solid/Device>
+#include <Solid/OpticalDisc>
+#include <Solid/PortableMediaPlayer>
+
 #include <algorithm>
+
+namespace {
+
+// Phones, media players and cameras, which Win7 lists as portable devices
+// rather than drives
+bool isPortableDevice(const Solid::Device &device, const QUrl &url)
+{
+    static const QStringList schemes = {
+        QStringLiteral("mtp"), QStringLiteral("afc"),
+        QStringLiteral("camera"), QStringLiteral("gphoto2"),
+    };
+    return device.is<Solid::PortableMediaPlayer>() || device.is<Solid::Camera>()
+        || schemes.contains(url.scheme());
+}
+
+} // namespace
 
 ComputerModel::ComputerModel(KFilePlacesModel *places, QObject *parent)
     : QAbstractTableModel(parent)
@@ -33,14 +55,23 @@ void ComputerModel::rebuild()
             continue;
 
         const KFilePlacesModel::GroupType group = m_places->groupType(index);
-        if (group != KFilePlacesModel::DevicesType
+        const bool isDevice = m_places->isDevice(index);
+        const QUrl url = m_places->url(index);
+
+        // The places model files mounted network shares, and the servers and
+        // shares saved as places, under Remote; Win7 lists both as network
+        // locations. Remote's own Network entry is the navigation pane's.
+        const bool remote = group == KFilePlacesModel::RemoteType;
+        if (remote && !isDevice && url.scheme() == QLatin1String("remote"))
+            continue;
+        if (!remote && group != KFilePlacesModel::DevicesType
             && group != KFilePlacesModel::RemovableDevicesType) {
             continue;
         }
 
         // An unmounted drive has nothing to open, so it is counted instead and
         // the view offers to connect it
-        if (m_places->setupNeeded(index)) {
+        if (isDevice && m_places->setupNeeded(index)) {
             ++unmounted;
             continue;
         }
@@ -48,14 +79,43 @@ void ComputerModel::rebuild()
         Device device;
         device.name = DriveLabel::forPlace(m_places, index);
         device.icon = m_places->icon(index);
-        device.url = m_places->url(index);
+        device.url = url;
         device.placeRow = row;
         device.removable = (group == KFilePlacesModel::RemovableDevicesType);
-        if (device.removable)
-            device.type = tr("Removable Disk");
-        else
-            device.type = tr("Local Disk");
         device.fsType = DriveLabel::fileSystemType(m_places, index);
+
+        const Solid::Device solid = m_places->deviceForIndex(index);
+        if (remote) {
+            device.category = NetworkLocations;
+            if (isDevice) {
+                device.type = tr("Network Drive");
+            } else {
+                // A saved location is a shortcut to a folder on the server,
+                // which Win7 describes as a file folder
+                device.type = tr("File folder");
+                device.fsType = device.type;
+                device.hasVolume = false;
+            }
+        } else if (!isDevice) {
+            // Bluetooth and KDE Connect entries, which are not drives
+            device.category = OtherItems;
+            device.type = tr("System Folder");
+            device.fsType.clear();
+            device.hasVolume = false;
+        } else if (isPortableDevice(solid, url)) {
+            device.category = PortableDevices;
+            device.type = tr("Portable Device");
+            device.fsType.clear();
+        } else if (device.removable) {
+            device.category = RemovableStorage;
+            device.type = tr("Removable Disk");
+        } else {
+            device.category = HardDiskDrives;
+            device.type = tr("Local Disk");
+        }
+        device.optical = solid.is<Solid::OpticalDisc>();
+        if (device.optical)
+            device.type = tr("CD Drive");
 
         // Any data change rebuilds the whole list, so starting each size from
         // scratch would drop the page back to an unknown figure every time
@@ -85,7 +145,7 @@ void ComputerModel::rebuild()
 
     // Only the drives with no figure yet, the rest being carried over
     for (const Device &device : std::as_const(m_devices)) {
-        if (!device.sizeKnown)
+        if (!device.sizeKnown && device.hasVolume)
             queryFreeSpace(device.url);
     }
 }
@@ -95,8 +155,10 @@ void ComputerModel::refresh()
     rebuild();
 
     // A rebuild keeps the figures it has, and a drive filling up changes no row
-    for (const Device &device : std::as_const(m_devices))
-        queryFreeSpace(device.url);
+    for (const Device &device : std::as_const(m_devices)) {
+        if (device.hasVolume)
+            queryFreeSpace(device.url);
+    }
 }
 
 void ComputerModel::setSortKey(SortKey key, Qt::SortOrder order)
@@ -261,6 +323,10 @@ QVariant ComputerModel::data(const QModelIndex &index, int role) const
         return device.removable;
     case FileSystemTypeRole:
         return device.fsType;
+    case CategoryRole:
+        return int(device.category);
+    case OpticalRole:
+        return device.optical;
     default:
         break;
     }
@@ -276,11 +342,11 @@ QVariant ComputerModel::data(const QModelIndex &index, int role) const
     case TotalSize:
         if (!device.sizeKnown)
             return QString();
-        return KIO::convertSize(device.total);
+        return Win7Format::byteSize(device.total);
     case FreeSpace:
         if (!device.sizeKnown)
             return QString();
-        return KIO::convertSize(device.available);
+        return Win7Format::byteSize(device.available);
     default:
         return {};
     }

@@ -8,6 +8,7 @@
 
 #include <AeroQt/infostrip.h>
 
+class QGridLayout;
 class QLabel;
 
 // Win7's details pane along the bottom, summarising the folder when nothing is
@@ -16,6 +17,13 @@ class DetailsPane : public QWidget {
     Q_OBJECT
 
 public:
+    // One "Label: value" pair, or the capacity bar where percentUsed is set
+    struct Property {
+        QString label;
+        QString value;
+        int percentUsed = -1;
+    };
+
     explicit DetailsPane(QWidget *parent = nullptr);
 
     // The free space line is empty for anything with no volume behind it
@@ -26,6 +34,10 @@ public:
     // a file item reports
     void showDrive(const QModelIndex &index);
 
+    // The Computer window with nothing selected: the computer's name, its
+    // workgroup, processor and memory
+    void showComputer();
+
     // Win7's Explorer has no status bar, so listing errors land here
     void showMessage(const QString &message);
 
@@ -34,11 +46,25 @@ public:
     void showContent(const QIcon &icon, const QString &primary,
                      const QString &secondary = QString());
 
+    // The name over a second line, then the pairs two to a column, labels
+    // right-aligned before their values, as Win7 lays out a drive or the
+    // computer
+    void showProperties(const QIcon &icon, const QString &name, const QString &secondary,
+                        const QList<Property> &properties);
+
 private:
-    // A 32px icon with two 9pt lines beside it
-    static constexpr int kPaneHeight = 52;
+    void setIcon(const QIcon &icon);
+    void clearProperties();
+
+    // Win7's pane: 53px tall with a 48px icon 16px from the left
+    static constexpr int kPaneHeight = 53;
+    static constexpr int kIconSize = 48;
 
     Aero::InfoStrip *m_strip;
+    QLabel *m_icon = nullptr;
     QLabel *m_primary = nullptr;
     QLabel *m_secondary = nullptr;
+    // The name and its second line in the first column, the pairs after it
+    QGridLayout *m_grid = nullptr;
+    QList<QWidget *> m_propertyWidgets;
 };

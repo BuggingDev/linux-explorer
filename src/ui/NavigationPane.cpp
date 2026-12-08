@@ -16,11 +16,13 @@
 #include <QEnterEvent>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QHash>
 #include <QInputDialog>
 #include <QMenu>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QSet>
 #include <QStandardPaths>
 #include <QTreeWidget>
 #include <QVariantAnimation>
@@ -361,11 +363,26 @@ void NavigationPane::addEntry(QTreeWidgetItem *group, const QModelIndex &placeIn
         return;
 
     auto *item = new QTreeWidgetItem(group);
-    // One call covers every kind of place
-    item->setText(0, Branding::displayName(url, DriveLabel::forPlace(m_places, placeIndex)));
+    // One call covers every kind of place; Win7 calls the recent folders
+    // Recent Places
+    if (url == QUrl(QStringLiteral("recentlyused:/locations")))
+        item->setText(0, tr("Recent Places"));
+    else
+        item->setText(0, Branding::displayName(url, DriveLabel::forPlace(m_places, placeIndex)));
     item->setIcon(0, m_places->icon(placeIndex));
     item->setData(0, Qt::UserRole, url);
     item->setData(0, kPlaceRowRole, placeIndex.row());
+    addPlaceholderIfExpandable(item, url);
+}
+
+void NavigationPane::addFolderEntry(QTreeWidgetItem *group, const QUrl &url,
+                                    const QString &name, const QIcon &icon)
+{
+    auto *item = new QTreeWidgetItem(group);
+    item->setText(0, Branding::displayName(url, name));
+    item->setIcon(0, icon);
+    item->setData(0, Qt::UserRole, url);
+    item->setData(0, kPlaceRowRole, -1);
     addPlaceholderIfExpandable(item, url);
 }
 
@@ -467,12 +484,41 @@ void NavigationPane::rebuild()
         addGroup(tr("Network"), {"folder-network", "network-workgroup", "network-server"},
                  QUrl(QStringLiteral("remote:/")));
 
+    // Win7's four libraries, always listed and in this order, whether or not
+    // the places model has a bookmark for them
+    struct Library {
+        QStandardPaths::StandardLocation location;
+        QString name;
+        QIcon icon;
+    };
+    const Library libraryFolders[] = {
+        {QStandardPaths::DocumentsLocation, tr("Documents"),
+         Aero::themeIcon({"folder-documents", "folder"})},
+        {QStandardPaths::MusicLocation, tr("Music"),
+         Aero::themeIcon({"folder-music", "folder-sound", "folder"})},
+        {QStandardPaths::PicturesLocation, tr("Pictures"),
+         Aero::themeIcon({"folder-pictures", "folder-image", "folder"})},
+        {QStandardPaths::MoviesLocation, tr("Videos"),
+         Aero::themeIcon({"folder-videos", "folder-video", "folder"})},
+    };
+    QHash<QString, QModelIndex> libraryPlaces;
+    QSet<QString> hiddenLibraries;
+    // Win7 lists the drives under Computer before the network locations, which
+    // the places model files first
+    QList<QModelIndex> networkLocations;
+
     for (int row = 0; row < m_places->rowCount(); ++row) {
         const QModelIndex index = m_places->index(row, 0);
-        if (m_places->isHidden(index))
-            continue;
-
         const QUrl placeUrl = m_places->url(index);
+        const bool library = m_places->groupType(index) == KFilePlacesModel::PlacesType
+            && isLibraryPlace(placeUrl);
+
+        if (m_places->isHidden(index)) {
+            // A library hidden here stays hidden rather than coming back below
+            if (library)
+                hiddenLibraries.insert(QDir::cleanPath(placeUrl.toLocalFile()));
+            continue;
+        }
 
         QTreeWidgetItem *group = nullptr;
         switch (m_places->groupType(index)) {
@@ -484,14 +530,21 @@ void NavigationPane::rebuild()
             if (isHome)
                 continue;
 
-            if (isLibraryPlace(placeUrl))
-                group = libraries;
-            else
-                group = favorites;
+            // Win7's Recycle Bin lives on the desktop, not in Favorites
+            if (placeUrl.scheme() == QLatin1String("trash"))
+                continue;
+
+            if (library) {
+                libraryPlaces.insert(QDir::cleanPath(placeUrl.toLocalFile()), index);
+                continue;
+            }
+            group = favorites;
             break;
         }
         case KFilePlacesModel::RecentlySavedType:
-        case KFilePlacesModel::SearchForType:
+            // Win7's Favorites has Recent Places but no list of recent files
+            if (placeUrl.path().startsWith(QLatin1String("/files")))
+                continue;
             group = favorites;
             break;
         case KFilePlacesModel::DevicesType:
@@ -502,12 +555,32 @@ void NavigationPane::rebuild()
             group = computer;
             break;
         case KFilePlacesModel::RemoteType:
-            group = network;
-            break;
+            // The Network heading itself, or a network location, which Win7
+            // keeps in the Computer folder as the Computer page does
+            if (placeUrl.scheme() == QLatin1String("remote")) {
+                group = network;
+                break;
+            }
+            networkLocations.append(index);
+            continue;
         default:
-            continue;   // tags and anything new upstream adds
+            continue;   // saved searches, tags and anything new upstream adds
         }
         addEntry(group, index);
+    }
+
+    for (const QModelIndex &index : std::as_const(networkLocations))
+        addEntry(computer, index);
+
+    for (const Library &library : libraryFolders) {
+        const QString dir = QDir::cleanPath(QStandardPaths::writableLocation(library.location));
+        if (dir.isEmpty() || dir == QDir::homePath() || hiddenLibraries.contains(dir))
+            continue;
+        const auto place = libraryPlaces.constFind(dir);
+        if (place != libraryPlaces.constEnd())
+            addEntry(libraries, place.value());
+        else if (QFileInfo(dir).isDir())
+            addFolderEntry(libraries, QUrl::fromLocalFile(dir), library.name, library.icon);
     }
 
     // Win7 opens with the groups expanded, and an empty heading would sit there

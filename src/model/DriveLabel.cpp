@@ -4,6 +4,8 @@
 
 #include <Solid/Block>
 #include <Solid/Device>
+#include <Solid/OpticalDisc>
+#include <Solid/OpticalDrive>
 #include <Solid/StorageVolume>
 
 #include <QHash>
@@ -60,6 +62,28 @@ QString deviceNode(const KFilePlacesModel *places, const QModelIndex &index)
     return block->device().section(QLatin1Char('/'), -1);
 }
 
+// What Win7 calls an optical drive, from the media the drive can handle
+static QString opticalDriveName(const Solid::Device &disc)
+{
+    Solid::Device device = disc;
+    while (device.isValid() && !device.is<Solid::OpticalDrive>())
+        device = device.parent();
+
+    const Solid::OpticalDrive *drive = device.as<Solid::OpticalDrive>();
+    if (!drive)
+        return QObject::tr("CD Drive");
+
+    const Solid::OpticalDrive::MediumTypes media = drive->supportedMedia();
+    if (media & (Solid::OpticalDrive::Bd | Solid::OpticalDrive::Bdr | Solid::OpticalDrive::Bdre))
+        return QObject::tr("BD-ROM Drive");
+    if (media & (Solid::OpticalDrive::Dvdr | Solid::OpticalDrive::Dvdrw | Solid::OpticalDrive::Dvdram
+                 | Solid::OpticalDrive::Dvdplusr | Solid::OpticalDrive::Dvdplusrw))
+        return QObject::tr("DVD RW Drive");
+    if (media & Solid::OpticalDrive::Dvd)
+        return QObject::tr("DVD Drive");
+    return QObject::tr("CD Drive");
+}
+
 QString forPlace(const KFilePlacesModel *places, const QModelIndex &index)
 {
     if (!places || !index.isValid())
@@ -69,6 +93,24 @@ QString forPlace(const KFilePlacesModel *places, const QModelIndex &index)
     const QString node = deviceNode(places, index);
     if (node.isEmpty() || label.isEmpty())
         return label;
+
+    // Win7 names a drive by its volume label, or by its kind when it has none
+    // ("Local Disk (C:)"), with the drive letter, which the device node stands
+    // in for here; a disc's label follows the letter ("DVD Drive (E:) DVD_ROM")
+    const Solid::Device device = places->deviceForIndex(index);
+    const Solid::StorageVolume *volume = device.as<Solid::StorageVolume>();
+    if (device.is<Solid::OpticalDisc>()) {
+        QString name = QStringLiteral("%1 (%2)").arg(opticalDriveName(device), node);
+        if (volume && !volume->label().isEmpty())
+            name += QLatin1Char(' ') + volume->label();
+        return name;
+    }
+    if (volume && volume->label().isEmpty()) {
+        const bool removable =
+            places->groupType(index) == KFilePlacesModel::RemovableDevicesType;
+        return QStringLiteral("%1 (%2)").arg(
+            removable ? QObject::tr("Removable Disk") : QObject::tr("Local Disk"), node);
+    }
 
     // The places model falls back to the node for an unlabelled volume, so a
     // label that already is or carries the node is left alone

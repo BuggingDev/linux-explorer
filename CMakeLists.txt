@@ -48,6 +48,7 @@ add_executable(explorer
     src/ui/AccessDialogs.cpp
     src/data/AutoMount.cpp
     src/data/Branding.cpp
+    src/data/ComputerInfo.cpp
     src/data/FileManagerService.cpp
     src/data/MenuEntries.cpp
     src/data/Settings.cpp
@@ -146,4 +147,7 @@ set_target_properties(explorer PROPERTIES
 
 install(TARGETS explorer RUNTIME DESTINATION bin)
 install(FILES linux-explorer.desktop DESTINATION share/applications)
+# Plasma's shortcut daemon reads launch shortcuts from the desktop files in this
+# folder, which is how Win+E opens Explorer on Computer, as it does on Win7
+install(FILES linux-explorer.desktop DESTINATION share/kglobalaccel)
 install(FILES linux-controlpanel.desktop DESTINATION share/applications)

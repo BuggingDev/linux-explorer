@@ -17,8 +17,9 @@ class QStackedWidget;
 class QTreeView;
 class QVBoxLayout;
 
-// Win7's Computer page, drives grouped under headings for the fixed and the
-// removable ones, in any of the eight view modes
+// Win7's Computer page, drives grouped under Win7's headings (hard disk drives,
+// removable storage, portable devices, network locations and other), in any of
+// the eight view modes
 //
 // These are real item views on the drive model, so selection, the rubber band,
 // the arrow keys and the context menu all come from Qt, and the grouping is
@@ -56,14 +57,15 @@ private:
     // Hidden wholesale when its filter matches nothing
     struct Section {
         QWidget *container = nullptr;
-        QLabel *heading = nullptr;
+        // A GroupHeader, the collapsible heading line
+        QWidget *heading = nullptr;
         QListView *view = nullptr;
         QSortFilterProxyModel *filter = nullptr;
         QString title;
     };
 
     void buildSections();
-    void addSection(QVBoxLayout *layout, const QString &title, bool removable);
+    void addSection(QVBoxLayout *layout, const QString &title, int category);
     void buildDetailsView();
     void applyMode();
     void updateSections();

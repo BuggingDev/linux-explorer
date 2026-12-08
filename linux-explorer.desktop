@@ -18,6 +18,9 @@ StartupNotify=true
 # taskbar group Explorer's windows under this entry rather than showing them as
 # an unrecognised application beside it.
 StartupWMClass=explorer
+# Win+E opens Computer, as on Win7. Plasma reads this from the copy installed
+# under share/kglobalaccel.
+X-KDE-Shortcuts=Meta+E
 Actions=NewWindow;OpenHome;
 
 # The closest thing to a Win7 jump list: right-clicking the taskbar button or

@@ -5,6 +5,7 @@
 #include "data/control/Branding.h"
 #include "ui/control/dialogs/LinverConfigDialog.h"
 #include "model/control/WeiBenchmark.h"
+#include "data/ComputerInfo.h"
 
 #include <QEvent>
 #include <QMouseEvent>
@@ -436,7 +437,7 @@ SystemPage::SystemPage(QScrollArea *sidebar, QWidget *parent)
     addInfoRow(nameGrid, gridRow++, "Computer name:", info.hostName);
     addInfoRow(nameGrid, gridRow++, "Full computer name:", info.hostName);
     addInfoRow(nameGrid, gridRow++, "Computer description:", QString());
-    addInfoRow(nameGrid, gridRow++, "Workgroup:", "WORKGROUP");
+    addInfoRow(nameGrid, gridRow++, "Workgroup:", ComputerInfo::workgroup());
 
     // "Change settings" sits at the right edge, on the "Computer name:" row
     nameGrid->addWidget(Win7::wrappedLabel("Change settings", /*link=*/true),

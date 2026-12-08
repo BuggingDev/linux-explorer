@@ -22,6 +22,7 @@
 #include "NavigationPane.h"
 #include "PreviewPane.h"
 #include "Settings.h"
+#include "Win7Format.h"
 #include "aero/arrows.h"
 #include "aero/buttons.h"
 #include "aero/strips.h"
@@ -2667,10 +2668,11 @@ void MainWindow::updateDetailsPane()
 {
     if (isComputerView()) {
         const QModelIndex selected = m_computerView->selectedIndex();
+        // With nothing selected Win7 describes the computer itself
         if (selected.isValid())
             m_details->showDrive(selected);
         else
-            m_details->showFolderSummary(m_computerView->deviceCount());
+            m_details->showComputer();
         return;
     }
 
@@ -2716,9 +2718,7 @@ void MainWindow::updateFreeSpace()
         if (job->error() || folder != m_freeSpaceUrl)
             return;   // navigated away while the job was running
 
-        const QString available = KIO::convertSize(job->availableSize());
-        const QString total = KIO::convertSize(job->size());
-        m_freeSpace = tr("%1 free of %2").arg(available, total);
+        m_freeSpace = Win7Format::freeOf(job->availableSize(), job->size());
         // A selection made in the meantime owns the pane now
         if (selectedItems().isEmpty() && !isComputerView())
             m_details->showFolderSummary(m_model->rowCount(), m_freeSpace);

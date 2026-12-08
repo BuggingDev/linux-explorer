@@ -10,6 +10,29 @@
 </div>
 <br>
 
+## About this fork
+
+This fork changes linux-explorer to look more like Windows 7:
+
+- The Computer window groups drives under Hard Disk Drives, Devices with
+  Removable Storage, Portable Devices, Network Location and Other. Each heading
+  folds its group when clicked.
+- Tiles, headings and capacity bars have Windows 7's sizes and spacing.
+- Drives get Windows 7's names, such as "Local Disk (sda2)".
+- Sizes are written as Windows writes them, such as "0.98 TB" or
+  "0 bytes free of 96.8 MB".
+- The details pane shows the computer's Workgroup, Processor and Memory. For a
+  selected drive it shows Space used, Space free, Total size and File system.
+- The navigation pane shows Favorites (Desktop, Downloads, Recent Places),
+  Libraries (Documents, Music, Pictures, Videos), Computer and Network.
+- Win+E opens Explorer on the Computer page.
+
+[docs/windows7.md](docs/windows7.md) lists every change and its source.
+
+The AUR package and the release binary below are upstream's, without these
+changes. To get this fork, clone this repository and follow
+[Building it yourself](#building-it-yourself).
+
 ## Installing
 
 On Arch or CachyOS it's on the AUR:

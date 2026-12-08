@@ -2,6 +2,7 @@
 #include "Assets.h"
 #include "aero/capacitybar.h"
 #include "ComputerModel.h"
+#include "Win7Format.h"
 #include "aero/text.h"
 #include "aero/listview.h"
 #include "aero/artwork.h"
@@ -16,7 +17,9 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QListView>
+#include <QMouseEvent>
 #include <QPainter>
+#include <QPolygon>
 #include <QScrollArea>
 #include <QSortFilterProxyModel>
 #include <QStackedWidget>
@@ -28,18 +31,45 @@
 
 namespace {
 
-// A 250px tile with a 4px gap
+// Win7's tile, measured on 96 DPI Win7 screenshots: 250x52 with a 4px gap both
+// ways, the 48px icon 4px in from the left, the text starting 53px right of the
+// icon's edge, the name's capitals 5px from the top, the bar 5px below them and
+// the free space line's capitals 4px below the bar
 constexpr int kTileWidth = 250;
 constexpr int kTileSpacingH = 4;
-constexpr int kTileSpacingV = 8;
+constexpr int kTileSpacingV = 4;
+constexpr int kTileIconInset = 4;
+constexpr int kTileTextOffset = 53;
+constexpr int kNameCapTop = 5;
+constexpr int kCapToBar = 5;
+constexpr int kBarToCap = 4;
+constexpr int kTileMinHeight = 52;
+
+// The group heading, measured the same way: the triangle 14px left of the
+// title, the title's capitals 21px above the first tile and 11px below the
+// last tile of the group before
+constexpr int kHeadingTextLeft = 14;
+constexpr int kHeadingCapToTile = 21;
+constexpr int kTileToHeadingCap = 11;
+constexpr auto kHeadingText = "#1E3287";
+constexpr auto kHeadingGlyph = "#262626";
+constexpr auto kHeadingRule = "#E2E2E2";
 
 constexpr int kIconGap = 10;
 constexpr int kLineGap = 3;
 
+// 52px at Win7's 9pt Segoe UI, growing with a larger font
 int tileHeight(const QFontMetrics &metrics)
 {
-    const int textHeight = metrics.height() * 2 + 2 * kLineGap + Aero::kCapacityBarHeight;
-    return qMax(48, textHeight) + 8;
+    const int bottom = kNameCapTop + metrics.capHeight() + kCapToBar
+        + Aero::kCapacityBarHeight + kBarToCap + metrics.capHeight() + metrics.descent() + 4;
+    return qMax(kTileMinHeight, bottom);
+}
+
+// Where to put a line of text so that its capitals start at capTop
+int lineTopForCap(const QFontMetrics &metrics, int capTop)
+{
+    return capTop - (metrics.ascent() - metrics.capHeight());
 }
 
 int contentHeight(const QFontMetrics &metrics)
@@ -64,9 +94,9 @@ QModelIndex indexForUrl(const QAbstractItemModel *model, const QUrl &url)
 // the drive model's
 class DriveFilter : public QSortFilterProxyModel {
 public:
-    DriveFilter(bool removable, QObject *parent = nullptr)
+    DriveFilter(int category, QObject *parent = nullptr)
         : QSortFilterProxyModel(parent)
-        , m_removable(removable)
+        , m_category(category)
     {
     }
 
@@ -75,11 +105,104 @@ protected:
     {
         const QModelIndex index =
             sourceModel()->index(row, ComputerModel::Name, parent);
-        return index.data(ComputerModel::RemovableRole).toBool() == m_removable;
+        return index.data(ComputerModel::CategoryRole).toInt() == m_category;
     }
 
 private:
-    bool m_removable;
+    int m_category;
+};
+
+// Win7's group heading: a triangle, the title with its count and a rule from
+// just past the title to the edge. Clicking it folds the group away and turns
+// the triangle into an outline pointing right, as Win7's grouped views do.
+class GroupHeader : public QWidget {
+public:
+    explicit GroupHeader(QWidget *parent = nullptr)
+        : QWidget(parent)
+    {
+        Aero::setPointSize(this, 11);
+        setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    }
+
+    std::function<void(bool collapsed)> onToggled;
+
+    void setText(const QString &text)
+    {
+        m_text = text;
+        updateGeometry();
+        update();
+    }
+
+    // The top of the title's capitals within this widget: what is left of the
+    // 11px from the tiles of the group above once their 4px grid gap is counted
+    static constexpr int kCapTop = kTileToHeadingCap - kTileSpacingV;
+
+    // Down to the top of the first tile, 21px below the capitals, so the group's
+    // tiles follow with no spacing of their own
+    QSize sizeHint() const override
+    {
+        const QFontMetrics metrics(font());
+        return QSize(kHeadingTextLeft + metrics.horizontalAdvance(m_text) + 24,
+                     kCapTop + kHeadingCapToTile);
+    }
+
+    QSize minimumSizeHint() const override
+    {
+        return QSize(0, sizeHint().height());
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (event->button() != Qt::LeftButton) {
+            QWidget::mousePressEvent(event);
+            return;
+        }
+        m_collapsed = !m_collapsed;
+        update();
+        if (onToggled)
+            onToggled(m_collapsed);
+    }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        const QFontMetrics metrics(font());
+        const int cap = kCapTop;
+        const int baseline = cap + metrics.capHeight();
+        const QColor glyph = Aero::Palette::rgb(kHeadingGlyph);
+
+        // A 6x6 triangle on the capitals, filled pointing down and to the
+        // right while open, an outline pointing right while folded
+        const int glyphTop = cap + (metrics.capHeight() - 6) / 2 + 1;
+        if (m_collapsed) {
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            painter.setPen(glyph);
+            painter.setBrush(Qt::NoBrush);
+            painter.drawPolygon(QPolygon({QPoint(1, glyphTop - 1), QPoint(5, glyphTop + 3),
+                                          QPoint(1, glyphTop + 7)}));
+        } else {
+            painter.setRenderHint(QPainter::Antialiasing, false);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(glyph);
+            painter.drawPolygon(QPolygon({QPoint(6, glyphTop), QPoint(6, glyphTop + 6),
+                                          QPoint(0, glyphTop + 6)}));
+        }
+
+        painter.setPen(Aero::Palette::rgb(kHeadingText));
+        painter.drawText(kHeadingTextLeft, baseline, m_text);
+
+        // The rule starts 7px past the title, level with its capitals plus 6
+        const int ruleLeft = kHeadingTextLeft + metrics.horizontalAdvance(m_text) + 7;
+        if (ruleLeft < width()) {
+            painter.setPen(Aero::Palette::rgb(kHeadingRule));
+            painter.drawLine(ruleLeft, cap + 6, width() - 1, cap + 6);
+        }
+    }
+
+private:
+    QString m_text;
+    bool m_collapsed = false;
 };
 
 // What a tile or content row draws beside a drive's icon
@@ -87,42 +210,62 @@ struct DriveText {
     QString name;
     // How full it is, or the filesystem when the size is not known
     QString figures;
+    // A disc's filesystem, on its own line under the figures
+    QString fileSystem;
     bool sizeKnown = false;
+    bool optical = false;
     int percentUsed = 0;
     QColor primary;
     QColor secondary;
 };
 
-// The name, the capacity bar and the figures stacked, and centred as a block
+void drawLine(QPainter *painter, const QFontMetrics &metrics, const QRect &area, int top,
+              const QString &text, const QColor &color)
+{
+    painter->setPen(color);
+    painter->drawText(QRect(area.left(), top, area.width(), metrics.height()),
+                      Qt::AlignLeft | Qt::AlignTop,
+                      metrics.elidedText(text, Qt::ElideRight, area.width()));
+}
+
+// Win7's tile text: the name, the capacity bar and "X free of Y" at the
+// measured offsets; a disc has no bar but its filesystem under the figures
+// ("0 bytes free of 383 MB", "UDF"), and a drive with no figures its name
+// alone, or with one line under it, centred
 void paintTileText(QPainter *painter, const QRect &area, const QFontMetrics &metrics,
                    const DriveText &drive)
 {
-    const int lineHeight = metrics.height();
-    const int barWidth = qMin(Aero::kCapacityBarWidth, area.width());
+    if (drive.sizeKnown && !drive.optical) {
+        const int nameCap = area.top() + kNameCapTop;
+        drawLine(painter, metrics, area, lineTopForCap(metrics, nameCap), drive.name,
+                 drive.primary);
 
-    int blockHeight = lineHeight * 2 + kLineGap;
-    if (drive.sizeKnown)
-        blockHeight += kLineGap + Aero::kCapacityBarHeight;
-
-    int y = area.top() + (area.height() - blockHeight) / 2;
-
-    const QRect nameRect(area.left(), y, area.width(), lineHeight);
-    painter->setPen(drive.primary);
-    painter->drawText(nameRect, Qt::AlignLeft | Qt::AlignVCenter,
-                      metrics.elidedText(drive.name, Qt::ElideRight, area.width()));
-    y += lineHeight + kLineGap;
-
-    if (drive.sizeKnown) {
-        const QRect barRect(area.left(), y, barWidth, Aero::kCapacityBarHeight);
+        const int barTop = nameCap + metrics.capHeight() + kCapToBar;
+        const QRect barRect(area.left(), barTop, qMin(Aero::kCapacityBarWidth, area.width()),
+                            Aero::kCapacityBarHeight);
         Aero::paintCapacityBar(painter, barRect, drive.percentUsed,
                                Explorer::Art::capacityBar());
-        y += Aero::kCapacityBarHeight + kLineGap;
+
+        const int figuresCap = barTop + Aero::kCapacityBarHeight + kBarToCap;
+        drawLine(painter, metrics, area, lineTopForCap(metrics, figuresCap), drive.figures,
+                 drive.secondary);
+        return;
     }
 
-    const QRect figuresRect(area.left(), y, area.width(), lineHeight);
-    painter->setPen(drive.secondary);
-    painter->drawText(figuresRect, Qt::AlignLeft | Qt::AlignVCenter,
-                      metrics.elidedText(drive.figures, Qt::ElideRight, area.width()));
+    QStringList lines{drive.name};
+    if (drive.sizeKnown)
+        lines << drive.figures;
+    if (drive.optical && !drive.fileSystem.isEmpty())
+        lines << drive.fileSystem;
+    else if (!drive.sizeKnown && !drive.figures.isEmpty())
+        lines << drive.figures;
+
+    const int lineHeight = metrics.height() + 1;
+    int top = area.top() + (area.height() - lineHeight * int(lines.size())) / 2;
+    for (int i = 0; i < lines.size(); ++i) {
+        drawLine(painter, metrics, area, top, lines.at(i), i == 0 ? drive.primary : drive.secondary);
+        top += lineHeight;
+    }
 }
 
 // The name over its bar on the left, and the figures at the far edge
@@ -206,16 +349,26 @@ public:
 
         const bool selected = opt.state & QStyle::State_Selected;
         const int iconSize = (m_layout == Tile) ? 48 : 32;
-        const QRect body = option.rect.adjusted(3, 4, -3, -4);
+
+        QRect iconRect;
+        QRect textArea;
+        if (m_layout == Tile) {
+            const QRect &tile = option.rect;
+            iconRect = QRect(tile.left() + kTileIconInset,
+                             tile.top() + (tile.height() - iconSize) / 2, iconSize, iconSize);
+            const int textLeft = iconRect.left() + kTileTextOffset;
+            textArea = QRect(textLeft, tile.top(), tile.right() - 3 - textLeft + 1, tile.height());
+        } else {
+            const QRect body = option.rect.adjusted(3, 4, -3, -4);
+            iconRect = QRect(body.left(), body.top() + (body.height() - iconSize) / 2,
+                             iconSize, iconSize);
+            textArea = body.adjusted(iconSize + kIconGap, 0, 0, 0);
+        }
 
         const QIcon icon = qvariant_cast<QIcon>(index.data(Qt::DecorationRole));
-        const QRect iconRect(body.left(),
-                             body.top() + (body.height() - iconSize) / 2,
-                             iconSize, iconSize);
         const QIcon::Mode iconMode = selected ? QIcon::Selected : QIcon::Normal;
         icon.paint(painter, iconRect, Qt::AlignCenter, iconMode);
 
-        const QRect textArea = body.adjusted(iconSize + kIconGap, 0, 0, 0);
         if (textArea.width() <= 0)
             return;
 
@@ -250,12 +403,12 @@ private:
 
         // Unmounted or unreadable, so listed but with no figure to draw from;
         // the partition's filesystem stands in for the missing numbers
-        if (drive.sizeKnown) {
-            drive.figures = QObject::tr("%1 free of %2").arg(KIO::convertSize(available),
-                                                             KIO::convertSize(total));
-        } else {
-            drive.figures = index.data(ComputerModel::FileSystemTypeRole).toString();
-        }
+        drive.optical = index.data(ComputerModel::OpticalRole).toBool();
+        drive.fileSystem = index.data(ComputerModel::FileSystemTypeRole).toString();
+        if (drive.sizeKnown)
+            drive.figures = Win7Format::freeOf(available, total);
+        else
+            drive.figures = drive.fileSystem;
 
         if (selected) {
             drive.primary = palette.color(QPalette::HighlightedText);
@@ -313,6 +466,13 @@ public:
         if (rowHeight <= 0)
             rowHeight = qMax(1, sizeHintForRow(0));
         return QSize(width, count * rowHeight);
+    }
+
+    // A scroll area's own minimum is two scroll bars' worth, taller than a row
+    // of tiles, and would pad every group out by the difference
+    QSize minimumSizeHint() const override
+    {
+        return QSize(0, sizeHint().height());
     }
 
 protected:
@@ -396,19 +556,25 @@ void ComputerView::buildSections()
     content->setObjectName(QStringLiteral("computerContent"));
     content->setStyleSheet(Aero::panelSheet(content->objectName(), Aero::Palette::Surface));
 
+    // The headings' triangles sit 10px from the pane's edge and the first
+    // title's capitals 14px from its top, the headings holding the 7px above
+    // their capitals themselves
     auto *layout = new QVBoxLayout(content);
-    layout->setContentsMargins(18, 14, 18, 14);
-    layout->setSpacing(16);
+    layout->setContentsMargins(8, 7, 18, 14);
+    layout->setSpacing(0);
 
-    addSection(layout, tr("Hard Disk Drives"), false);
-    addSection(layout, tr("Devices with Removable Storage"), true);
+    addSection(layout, tr("Hard Disk Drives"), ComputerModel::HardDiskDrives);
+    addSection(layout, tr("Devices with Removable Storage"), ComputerModel::RemovableStorage);
+    addSection(layout, tr("Portable Devices"), ComputerModel::PortableDevices);
+    addSection(layout, tr("Network Location"), ComputerModel::NetworkLocations);
+    addSection(layout, tr("Other"), ComputerModel::OtherItems);
     layout->addStretch(1);
 
     m_scroll->setWidget(content);
     m_stack->addWidget(m_scroll);
 }
 
-void ComputerView::addSection(QVBoxLayout *layout, const QString &title, bool removable)
+void ComputerView::addSection(QVBoxLayout *layout, const QString &title, int category)
 {
     Section section;
     section.title = title;
@@ -416,20 +582,18 @@ void ComputerView::addSection(QVBoxLayout *layout, const QString &title, bool re
     section.container = new QWidget;
     auto *box = new QVBoxLayout(section.container);
     box->setContentsMargins(0, 0, 0, 0);
-    box->setSpacing(8);
+    box->setSpacing(0);
 
-    auto *heading = new QHBoxLayout;
-    heading->setContentsMargins(0, 0, 0, 0);
-    heading->setSpacing(8);
-    section.heading = Aero::label(title, 11, Aero::Palette::HeadingText);
-    heading->addWidget(section.heading, 0, Qt::AlignVCenter);
-    heading->addWidget(Aero::hairline(), 1, Qt::AlignVCenter);
-    box->addLayout(heading);
+    auto *header = new GroupHeader;
+    section.heading = header;
+    header->setText(title);
+    box->addWidget(header);
 
-    section.filter = new DriveFilter(removable, this);
+    section.filter = new DriveFilter(category, this);
     section.filter->setSourceModel(m_model);
 
     auto *list = new DriveList;
+    header->onToggled = [list](bool collapsed) { list->setVisible(!collapsed); };
     section.view = list;
     list->setModel(section.filter);
     list->setModelColumn(ComputerModel::Name);
@@ -444,7 +608,13 @@ void ComputerView::addSection(QVBoxLayout *layout, const QString &title, bool re
     // Everything downstream acts on a single drive
     list->setSelectionMode(QAbstractItemView::SingleSelection);
     Aero::setPointSize(list, 9);
-    box->addWidget(list);
+    // The tiles start 5px right of the heading's triangle, 3px of which come
+    // from the grid cell centring the 250px tile in its 254px
+    auto *indent = new QHBoxLayout;
+    indent->setContentsMargins(4, 0, 0, 0);
+    indent->setSpacing(0);
+    indent->addWidget(list);
+    box->addLayout(indent);
 
     connect(list, &QAbstractItemView::activated, this, [this](const QModelIndex &index) {
         const QUrl url = urlAt(index);
@@ -617,7 +787,7 @@ void ComputerView::updateSections()
         const int count = section.filter->rowCount();
         // A heading with no drives under it is not drawn at all
         section.container->setVisible(count > 0);
-        section.heading->setText(
+        static_cast<GroupHeader *>(section.heading)->setText(
             QStringLiteral("%1 (%2)").arg(section.title).arg(count));
         section.view->updateGeometry();
     }
@@ -683,7 +853,8 @@ bool ComputerView::stepToNeighbour(QListView *from, int direction)
     while (next >= 0 && next < m_sections.size()) {
         const Section &section = m_sections.at(next);
         const int rows = section.filter->rowCount();
-        if (section.container->isVisible() && rows > 0) {
+        // A folded group is skipped, as its drives are out of sight
+        if (section.container->isVisible() && section.view->isVisible() && rows > 0) {
             // Entering from above lands on the first drive and from below the last
             const int targetRow = (direction > 0) ? 0 : rows - 1;
             const QModelIndex target = section.filter->index(targetRow, ComputerModel::Name);

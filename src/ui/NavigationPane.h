@@ -67,6 +67,11 @@ private:
                               const QUrl &url = QUrl());
     void addEntry(QTreeWidgetItem *group, const QModelIndex &placeIndex);
 
+    // A folder with no bookmark behind it, such as a library the places model
+    // does not list
+    void addFolderEntry(QTreeWidgetItem *group, const QUrl &url, const QString &name,
+                        const QIcon &icon);
+
     // A placeholder child makes the triangle appear without reading the
     // subfolders, since scanning up front would stall on an unresponsive mount
     void addPlaceholderIfExpandable(QTreeWidgetItem *item, const QUrl &url);
