@@ -119,8 +119,8 @@ Pixel sizes were measured on the 96 DPI Windows 7 screenshots listed under
   - **Libraries**: Documents, Music, Pictures, Videos;
   - **Computer**: the drives, then the network locations;
   - **Network**.
-- KDE's Trash and Recent Files places are not shown under Favorites. On
-  Windows 7 the Recycle Bin is on the desktop.
+- KDE's Trash, Recent Files, Modified Today and Modified Yesterday places are
+  not shown under Favorites. On Windows 7 the Recycle Bin is on the desktop.
 - KDE's Recent Locations place is shown as Recent Places.
 - The four libraries are always shown when their folders exist, whether or not
   they are bookmarked. A library hidden in the places panel stays hidden.

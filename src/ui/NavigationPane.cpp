@@ -542,8 +542,10 @@ void NavigationPane::rebuild()
             break;
         }
         case KFilePlacesModel::RecentlySavedType:
-            // Win7's Favorites has Recent Places but no list of recent files
-            if (placeUrl.path().startsWith(QLatin1String("/files")))
+            // Win7's Favorites has Recent Places, but no list of recent files
+            // and nothing like KDE's Modified Today and Modified Yesterday
+            if (placeUrl.scheme() != QLatin1String("recentlyused")
+                || !placeUrl.path().startsWith(QLatin1String("/locations")))
                 continue;
             group = favorites;
             break;
