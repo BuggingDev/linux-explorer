@@ -12,6 +12,8 @@
 
 ## About this fork
 
+<img src="docs/screenshots/computer.png" alt="The Computer window in this fork" width="820">
+
 This fork changes linux-explorer to look more like Windows 7:
 
 - The Computer window groups drives under Hard Disk Drives, Devices with
