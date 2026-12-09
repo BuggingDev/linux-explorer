@@ -30,6 +30,9 @@ public:
     // Hands the locations to the Explorer already running
     static bool forward(const QStringList &uris, bool reveal);
 
+    // Asks the Explorer already running to restore the last session's windows
+    static bool forwardRestore();
+
     // The activation token this process was launched with, so a window opened
     // for another application may take the focus
     static QString startupId();

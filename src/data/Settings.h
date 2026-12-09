@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QPoint>
 #include <QString>
 #include <QStringList>
 
@@ -34,6 +35,12 @@ void setSplitterState(const QByteArray &state);
 // width to whichever section sat at that index first
 QByteArray headerState();
 void setHeaderState(const QByteArray &state);
+
+// How far a window's own corner sits from its frame's, the decoration's size.
+// KWin places a window a tab drag carries by its frame, so the point handed to
+// it is moved by this: SMOD's, until a drop measures the decoration in use
+QPoint tabDragFrameOffset();
+void setTabDragFrameOffset(const QPoint &offset);
 
 bool showHiddenFiles();
 void setShowHiddenFiles(bool show);
@@ -74,6 +81,11 @@ void setAlwaysShowTabs(bool show);
 // window used last, as Windows 11 can be set to, instead of in a window of their own
 bool externalFoldersInTabs();
 void setExternalFoldersInTabs(bool tabs);
+
+// Folder Options, View, the folder windows and their tabs open at logoff opened
+// again at the next logon, off by default as in Windows
+bool restoreFolderWindows();
+void setRestoreFolderWindows(bool restore);
 
 // Folder Options, General, the folders used most listed in Favorites after the
 // pinned ones, as Windows 10 and 11 list them under Quick access

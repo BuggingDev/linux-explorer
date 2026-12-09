@@ -191,6 +191,20 @@ QColor TabStrip::selectedBorder()
     return kSelectedBorder;
 }
 
+QPoint TabStrip::loneTabPoint(const QPoint &grab)
+{
+    // A lone tab is as wide as tabs get, so a grab past the end of a narrow tab
+    // is pulled in, and one on the close button moves off it
+    const int x = qBound(kPadding, grab.x(), kMaxTabWidth - kTabGap - kCloseSize - kPadding);
+    const int y = qBound(kSelectedTop + 1, grab.y(), kHeight - 2);
+    return QPoint(kLeftMargin + x, y);
+}
+
+QString TabStrip::tabMimeType()
+{
+    return QStringLiteral("application/x-linux-explorer-tab");
+}
+
 int TabStrip::available() const
 {
     return qMax(0, width() - kLeftMargin - kRightMargin - kNewTabWidth - kTabGap);
@@ -289,6 +303,12 @@ int TabStrip::tabAt(const QPoint &pos) const
             return i;
     }
     return -1;
+}
+
+int TabStrip::insertionAt(int x) const
+{
+    const int left = x - kLeftMargin + m_scroll;
+    return qBound(0, qRound(double(left) / tabWidth()), int(m_tabs.size()));
 }
 
 void TabStrip::paintTab(QPainter &painter, int index, const QRect &rect) const
@@ -443,6 +463,14 @@ void TabStrip::paintEvent(QPaintEvent *)
     if (m_current >= 0)
         paintTab(painter, m_current, tabRect(m_current));
 
+    // The gap another window's tab would drop into, in the hot outline's blue
+    if (m_insertAt >= 0) {
+        const int x = qBound(kLeftMargin, kLeftMargin + m_insertAt * tabWidth() - m_scroll
+                                              - kTabGap / 2 - 1,
+                             kLeftMargin + available() - 2);
+        painter.fillRect(QRect(x, kInactiveTop - 2, 2, kHeight - kInactiveTop + 2), kHotBorder);
+    }
+
     painter.setClipping(false);
     paintNewTab(painter);
 }
@@ -557,12 +585,23 @@ void TabStrip::mouseMoveEvent(QMouseEvent *event)
             m_dragging = true;
 
         if (m_dragging) {
+            // Where the pointer holds the tab, which stays under it from here on
+            const QPoint grab(m_dragOffset, m_pressPos.y());
+
+            // The only tab is the window's handle, as in Windows 11, carrying
+            // the whole window along and into another one's row
+            if (m_tabs.size() == 1) {
+                const QPoint press = m_pressPos;
+                endDrag();
+                Q_EMIT windowDragRequested(press);
+                return;
+            }
+
             // Far enough off the strip, the tab comes away as a window
-            if (m_tabs.size() > 1
-                && (pos.y() < -kTearDistance || pos.y() > height() + kTearDistance)) {
+            if (pos.y() < -kTearDistance || pos.y() > height() + kTearDistance) {
                 const int index = m_pressIndex;
                 endDrag();
-                Q_EMIT tearOffRequested(index, event->globalPosition().toPoint());
+                Q_EMIT tearOffRequested(index, grab);
                 return;
             }
 
@@ -664,7 +703,8 @@ void TabStrip::contextMenuEvent(QContextMenuEvent *event)
 
 void TabStrip::dragEnterEvent(QDragEnterEvent *event)
 {
-    if (event->mimeData()->hasUrls())
+    const QMimeData *data = event->mimeData();
+    if (data->hasUrls() || data->hasFormat(tabMimeType()))
         event->acceptProposedAction();
     else
         event->ignore();
@@ -672,6 +712,18 @@ void TabStrip::dragEnterEvent(QDragEnterEvent *event)
 
 void TabStrip::dragMoveEvent(QDragMoveEvent *event)
 {
+    // Another window's tab goes in between tabs, and switches to none of them
+    if (event->mimeData()->hasFormat(tabMimeType())) {
+        const int at = insertionAt(qRound(event->position().x()));
+        if (at != m_insertAt) {
+            m_insertAt = at;
+            update();
+        }
+        event->setDropAction(Qt::MoveAction);
+        event->accept();
+        return;
+    }
+
     const int index = tabAt(event->position().toPoint());
     if (index != m_dropIndex) {
         m_dropIndex = index;
@@ -692,6 +744,7 @@ void TabStrip::dragLeaveEvent(QDragLeaveEvent *event)
 {
     m_dropSwitch.stop();
     m_dropIndex = -1;
+    m_insertAt = -1;
     m_hover = -1;
     update();
     QWidget::dragLeaveEvent(event);
@@ -700,6 +753,14 @@ void TabStrip::dragLeaveEvent(QDragLeaveEvent *event)
 void TabStrip::dropEvent(QDropEvent *event)
 {
     m_dropSwitch.stop();
+    if (event->mimeData()->hasFormat(tabMimeType())) {
+        const int at = insertionAt(qRound(event->position().x()));
+        m_insertAt = -1;
+        update();
+        Q_EMIT tabWindowDropped(event, at);
+        return;
+    }
+
     const int index = tabAt(event->position().toPoint());
     m_dropIndex = -1;
     m_hover = -1;

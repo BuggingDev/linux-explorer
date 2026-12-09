@@ -123,6 +123,19 @@ bool FileManagerService::forward(const QStringList &uris, bool reveal)
     return reply.type() != QDBusMessage::ErrorMessage;
 }
 
+bool FileManagerService::forwardRestore()
+{
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected())
+        return false;
+    const QDBusMessage call = QDBusMessage::createMethodCall(
+        kAppService, ActiveFolderService::objectPath(),
+        QStringLiteral("io.github.actuallyaridan.LinuxExplorer"),
+        QStringLiteral("RestoreSession"));
+    const QDBusMessage reply = bus.call(call);
+    return reply.type() != QDBusMessage::ErrorMessage;
+}
+
 void FileManagerService::ShowFolders(const QStringList &uriList,
                                      const QString &startupId)
 {

@@ -44,6 +44,13 @@ public:
     static QColor selectedFill();
     static QColor selectedBorder();
 
+    // Where a tab held at the given point, relative to its own left edge and
+    // the strip's top, is held once it is the only tab of a strip
+    static QPoint loneTabPoint(const QPoint &grab);
+
+    // A tab being dragged between windows, as data a strip can take
+    static QString tabMimeType();
+
     QSize sizeHint() const override;
     QSize minimumSizeHint() const override;
 
@@ -60,8 +67,17 @@ Q_SIGNALS:
     // The event is still live, and has to be used before returning
     void tabDropped(QDropEvent *event, int index);
 
-    // A tab dragged off the strip, to become a window of its own
-    void tearOffRequested(int index, const QPoint &globalPos);
+    // A tab dragged off the strip, to become a window of its own. The grab is
+    // where the pointer holds the tab, from its left edge and the strip's top
+    void tearOffRequested(int index, const QPoint &grab);
+
+    // The only tab dragged, which moves the window as Windows 11 does. The
+    // point is where it was pressed, in the strip's coordinates
+    void windowDragRequested(const QPoint &pressPos);
+
+    // Another window's tab let go on this strip, to go in at the given place.
+    // The event is still live, and has to be used before returning
+    void tabWindowDropped(QDropEvent *event, int at);
 
     // The selected tab's rectangle changed, by a resize, a scroll or a drag
     void currentTabMoved();
@@ -106,6 +122,9 @@ private:
     // The tab under the point, -1 for none
     int tabAt(const QPoint &pos) const;
 
+    // Where a tab let go at this x goes in, from 0 to the count
+    int insertionAt(int x) const;
+
     void paintTab(QPainter &painter, int index, const QRect &rect) const;
     void paintClose(QPainter &painter, const QRect &rect, bool selected,
                     bool hot, bool pressed) const;
@@ -136,4 +155,7 @@ private:
     // Resting a file drag on a tab switches to it, as Windows does
     QTimer m_dropSwitch;
     int m_dropIndex = -1;
+
+    // Where another window's tab would go in, marked while it is dragged over
+    int m_insertAt = -1;
 };

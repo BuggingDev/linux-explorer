@@ -23,6 +23,7 @@
 #include "PreviewPane.h"
 #include "Settings.h"
 #include "FrequentFolders.h"
+#include "SessionStore.h"
 #include "TabStrip.h"
 #include "Win7Format.h"
 #include "aero/arrows.h"
@@ -52,7 +53,9 @@
 #include <QCloseEvent>
 #include <QCompleter>
 #include <QCursor>
+#include <QDataStream>
 #include <QDir>
+#include <QDrag>
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFileSystemModel>
@@ -68,8 +71,10 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPixmap>
 #include <QProgressBar>
 #include <QPropertyAnimation>
 #include <QPushButton>
@@ -123,6 +128,13 @@ constexpr int kMaxClosedTabs = 25;
 
 // How long the window has to stay on a folder for it to count as used
 constexpr int kDwellMs = 3000;
+
+// How long after a drag lets a window go the pointer is looked for over it
+constexpr int kDropMeasureMs = 2000;
+
+// A measured decoration larger than this is some other movement, not a frame
+constexpr int kMaxFrameSide = 40;
+constexpr int kMaxFrameTop = 80;
 
 // The frame line under the selected tab, painted over in the tab's own colours
 // so the tab runs on into the command bar as Windows 7's tabs run into the page
@@ -315,6 +327,88 @@ MainWindow *MainWindow::openWindow(const QUrl &folder, const QList<QUrl> &select
         KWindowSystem::activateWindow(handle);
 
     return window;
+}
+
+int MainWindow::restoreSession()
+{
+    const QJsonArray windows = SessionStore::instance()->takeLastSession();
+    int opened = 0;
+    for (const QJsonValue &value : windows) {
+        const QJsonObject entry = value.toObject();
+        const QJsonArray tabs = entry.value(QStringLiteral("tabs")).toArray();
+        int current = entry.value(QStringLiteral("current")).toInt();
+
+        // A folder deleted or unmounted since is left out
+        QList<QUrl> urls;
+        for (int i = 0; i < tabs.size(); ++i) {
+            const QUrl url(tabs.at(i).toString(), QUrl::StrictMode);
+            const bool gone = !url.isValid()
+                || (url.isLocalFile() && !QFileInfo(url.toLocalFile()).isDir());
+            if (gone) {
+                if (i < current)
+                    --current;
+                continue;
+            }
+            urls.append(locationForMode(url));
+        }
+        if (urls.isEmpty())
+            continue;
+        current = qBound(0, current, int(urls.size()) - 1);
+
+        auto *window = new MainWindow(urls.at(current));
+        const QByteArray geometry =
+            QByteArray::fromBase64(entry.value(QStringLiteral("geometry")).toString().toLatin1());
+        if (!geometry.isEmpty())
+            window->restoreGeometry(geometry);
+        for (int i = 0; i < urls.size(); ++i) {
+            if (i == current)
+                continue;
+            TabState state;
+            state.history = {urls.at(i)};
+            state.historyIndex = 0;
+            window->insertTab(i, state, false);
+        }
+        window->show();
+        ++opened;
+    }
+    return opened;
+}
+
+QJsonArray MainWindow::sessionSnapshot()
+{
+    QJsonArray windows;
+    for (const MainWindow *window : std::as_const(g_windows)) {
+        // A window closing is hidden first and only deleted later
+        if (window->isVisible())
+            windows.append(window->sessionEntry());
+    }
+    return windows;
+}
+
+QJsonObject MainWindow::sessionEntry() const
+{
+    QJsonArray tabs;
+    int current = 0;
+    for (int i = 0; i < m_tabs.size(); ++i) {
+        QUrl url = tabUrl(i);
+        // Search results come back as the folder searched, the search being
+        // over, and an elevated view as the plain folder, never asking for a
+        // password at logon
+        if (Locations::isSearch(url))
+            url = Locations::searchFolder(url);
+        if (url.scheme() == QLatin1String("admin"))
+            url.setScheme(QStringLiteral("file"));
+        if (!url.isValid())
+            continue;
+        if (i == m_currentTab)
+            current = int(tabs.size());
+        tabs.append(url.toString(QUrl::FullyEncoded));
+    }
+    QJsonObject entry;
+    entry.insert(QStringLiteral("tabs"), tabs);
+    entry.insert(QStringLiteral("current"), current);
+    entry.insert(QStringLiteral("geometry"), QString::fromLatin1(saveGeometry().toBase64()));
+    return entry;
 }
 
 MainWindow::Crumb MainWindow::driveFor(const QString &path) const
@@ -554,9 +648,25 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
             --m_currentTab;
         else if (from > m_currentTab && to <= m_currentTab)
             ++m_currentTab;
+        SessionStore::instance()->windowsChanged();
     });
-    connect(m_tabStrip, &TabStrip::tearOffRequested, this,
-            [this](int index, const QPoint &) { moveTabToNewWindow(index); });
+    connect(m_tabStrip, &TabStrip::tearOffRequested, this, &MainWindow::tearOffTab);
+    connect(m_tabStrip, &TabStrip::windowDragRequested, this, [this](const QPoint &pressPos) {
+        followPointer(m_tabStrip, m_tabStrip->mapTo(this, pressPos));
+    });
+    connect(m_tabStrip, &TabStrip::tabWindowDropped, this, [this](QDropEvent *event, int at) {
+        MainWindow *source = windowFromTabDrag(event->mimeData());
+        if (!source || source == this) {
+            event->ignore();
+            return;
+        }
+        // Taken once the drag carrying that window has finished, the window
+        // being the drag's own and still in use until then
+        source->m_joinWindow = this;
+        source->m_joinAt = at;
+        event->setDropAction(Qt::MoveAction);
+        event->accept();
+    });
     connect(m_tabStrip, &TabStrip::tabDropped, this, [this](QDropEvent *event, int index) {
         const QUrl destination = tabUrl(index);
         // Neither Computer nor the Control Panel is somewhere files can go
@@ -584,8 +694,7 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     connect(m_places, &NavigationPane::urlActivated, this, &MainWindow::navigateTo);
     connect(m_places, &NavigationPane::newWindowRequested,
             this, &MainWindow::openNewWindow);
-    connect(m_places, &NavigationPane::newTabRequested, this,
-            [this](const QUrl &url) { openInNewTab(url, false); });
+    connect(m_places, &NavigationPane::newTabRequested, this, &MainWindow::openInNewTab);
     connect(m_places, &NavigationPane::emptyTrashRequested, this,
             [this] { FileOps::emptyTrash(this); });
     connect(m_places, &NavigationPane::connectDrivesRequested,
@@ -744,15 +853,28 @@ void MainWindow::setVisible(bool visible)
     QGuiApplication::setDesktopFileName(QStringLiteral("explorer"));
     QMainWindow::setVisible(true);
     QGuiApplication::setDesktopFileName(dialogs);
+    SessionStore::instance()->windowsChanged();
 }
 
 MainWindow::~MainWindow()
 {
     g_windows.removeOne(this);
+    // A window given away to another is no closing, its tabs living on there
+    if (m_absorbed)
+        SessionStore::instance()->windowsChanged();
+    else
+        SessionStore::instance()->windowClosed();
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    SessionStore::instance()->windowClosing();
+    // Its tabs went into another window, whose size is the one to keep
+    if (m_absorbed) {
+        QMainWindow::closeEvent(event);
+        return;
+    }
+
     Settings::setWindowGeometry(saveGeometry());
 
     // The Control Panel hides the panes, which would otherwise be remembered
@@ -2214,10 +2336,11 @@ QWidget *MainWindow::buildBody()
 
     m_fileView = new FileView(m_model);
     connect(m_fileView, &FileView::activated, this, &MainWindow::activateIndex);
-    connect(m_fileView, &FileView::middleClicked, this, [this](const QModelIndex &index) {
+    connect(m_fileView, &FileView::middleClicked, this,
+            [this](const QModelIndex &index, Qt::KeyboardModifiers modifiers) {
         const KFileItem item = m_model->itemForIndex(index);
         if (!item.isNull())
-            openInNewTabs({item});
+            openInNewTabs({item}, modifiers.testFlag(Qt::ShiftModifier));
     });
     connect(m_fileView, &FileView::contextMenuRequested,
             this, &MainWindow::showContextMenu);
@@ -2335,6 +2458,30 @@ QWidget *MainWindow::buildBody()
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
+    // The pointer seen over a window a drag just let go of says where the drag
+    // put it, and so how much frame the compositor counted in
+    if (m_measureDrop && event->type() == QEvent::Enter) {
+        auto *widget = qobject_cast<QWidget *>(watched);
+        if (widget && widget->window() == this) {
+            m_measureDrop = false;
+            const QPoint pointer = static_cast<QEnterEvent *>(event)->scenePosition().toPoint();
+            const QPoint frame = m_dropHotSpot - pointer;
+            // Kept once two drops agree, a window held back at the screen's
+            // edge measuring wrong once
+            static QPoint candidate(-1, -1);
+            const bool plausible = frame.x() >= 0 && frame.x() <= kMaxFrameSide
+                && frame.y() >= 0 && frame.y() <= kMaxFrameTop;
+            if (!plausible || frame == Settings::tabDragFrameOffset()) {
+                candidate = QPoint(-1, -1);
+            } else if (frame == candidate) {
+                Settings::setTabDragFrameOffset(frame);
+                candidate = QPoint(-1, -1);
+            } else {
+                candidate = frame;
+            }
+        }
+    }
+
     // Every window installs this filter on the application, so without the
     // check on which is active the first one opened answers for all of them
     if (event->type() == QEvent::MouseButtonPress && isActiveWindow()) {
@@ -2522,6 +2669,7 @@ void MainWindow::showLocation(const QUrl &url)
         m_dwellUrl = url;
         m_dwellTimer->start();
     }
+    SessionStore::instance()->windowsChanged();
 }
 
 void MainWindow::navigateTo(const QUrl &url)
@@ -2814,6 +2962,7 @@ int MainWindow::insertTab(int at, const TabState &state, bool activate)
     m_tabStrip->setCurrentIndex(m_currentTab);
     updateTabStripVisibility();
     m_actReopenTab->setEnabled(!m_closedTabs.isEmpty());
+    SessionStore::instance()->windowsChanged();
 
     if (activate)
         switchToTab(at);
@@ -2830,17 +2979,19 @@ void MainWindow::openInNewTab(const QUrl &url, bool activate)
     insertTab(m_tabs.size(), state, activate);
 }
 
-void MainWindow::openInNewTabs(const QList<KFileItem> &items)
+void MainWindow::openInNewTabs(const QList<KFileItem> &items, bool activate)
 {
     // Only the things this application can browse, as for a new window
     for (const KFileItem &item : items) {
-        if (item.isDir()) {
-            openInNewTab(item.url(), false);
+        QUrl url;
+        if (item.isDir())
+            url = item.url();
+        else
+            url = Archives::urlFor(item);
+        if (!url.isValid())
             continue;
-        }
-        const QUrl archive = Archives::urlFor(item);
-        if (archive.isValid())
-            openInNewTab(archive, false);
+        openInNewTab(url, activate);
+        activate = false;
     }
 }
 
@@ -2884,6 +3035,7 @@ void MainWindow::closeTab(int index)
         m_tabStrip->setCurrentIndex(m_currentTab);
     }
     updateTabStripVisibility();
+    SessionStore::instance()->windowsChanged();
 }
 
 void MainWindow::closeOtherTabs(int index)
@@ -2924,10 +3076,10 @@ void MainWindow::duplicateTab(int index)
     insertTab(index + 1, state, true);
 }
 
-void MainWindow::moveTabToNewWindow(int index)
+MainWindow *MainWindow::detachTab(int index)
 {
     if (index < 0 || index >= m_tabs.size() || m_tabs.size() < 2)
-        return;
+        return nullptr;
     const TabState state = index == m_currentTab ? currentTabState() : m_tabs.at(index);
 
     // Taken out without going on the closed list, the tab living on elsewhere
@@ -2952,7 +3104,147 @@ void MainWindow::moveTabToNewWindow(int index)
     if (!state.selection.isEmpty())
         window->selectOnArrival(state.selection);
     window->m_pendingScroll = state.scroll;
-    window->show();
+    return window;
+}
+
+void MainWindow::moveTabToNewWindow(int index)
+{
+    if (MainWindow *window = detachTab(index))
+        window->show();
+}
+
+void MainWindow::tearOffTab(int index, const QPoint &grab)
+{
+    // The new window is laid out as this one, so the tab, alone at the start
+    // of its strip, sits where this window's first tab would
+    const QPoint strip = m_tabStrip->mapTo(this, QPoint(0, 0));
+    QSize size = this->size();
+    if ((isMaximized() || isFullScreen()) && normalGeometry().isValid())
+        size = normalGeometry().size();
+
+    MainWindow *window = detachTab(index);
+    if (!window)
+        return;
+    // The size the last window closed at may have been maximized
+    window->setWindowState(window->windowState()
+                           & ~(Qt::WindowMaximized | Qt::WindowFullScreen));
+    window->resize(size);
+    window->followPointer(m_tabStrip, strip + TabStrip::loneTabPoint(grab));
+}
+
+void MainWindow::followPointer(QWidget *dragSource, const QPoint &hotSpot)
+{
+    QPointer<MainWindow> self(this);
+
+    // Under X11 the window can be put under the pointer and the move handed to
+    // the window manager, the button still being down
+    if (!QGuiApplication::platformName().startsWith(QLatin1String("wayland"))) {
+        if (!isVisible()) {
+            setGeometry(QRect(QCursor::pos() - hotSpot, size()));
+            show();
+        }
+        if (QWindow *handle = windowHandle())
+            handle->startSystemMove();
+        return;
+    }
+
+    // Under Wayland a window cannot place itself, and the drag carries it
+    // instead: Qt attaches the window its data names to the drag
+    // (xdg-toplevel-drag), as QMainWindow does with a dock widget, so the
+    // compositor keeps the hot spot under the pointer. Shown first, so the
+    // window has its toplevel to attach and maps already attached, under the
+    // pointer, as the drag runs
+    if (!isVisible())
+        show();
+    QWindow *handle = windowHandle();
+    if (!handle)
+        return;
+
+    const auto serialize = [](const auto &value) {
+        QByteArray bytes;
+        QDataStream stream(&bytes, QIODevice::WriteOnly);
+        stream << value;
+        return bytes;
+    };
+    // KWin places the window by its frame, decoration and all, where the
+    // protocol means the window's own corner, so the point is moved by the
+    // decoration's size, measured below once the window is let go
+    const QPoint framed = hotSpot + Settings::tabDragFrameOffset();
+    auto *data = new QMimeData;
+    data->setData(QStringLiteral("application/x-qt-mainwindowdrag-window"),
+                  serialize(reinterpret_cast<qintptr>(handle)));
+    data->setData(QStringLiteral("application/x-qt-mainwindowdrag-position"),
+                  serialize(framed));
+    // For a strip it is dropped on, which only takes it from this process
+    QByteArray tab;
+    {
+        QDataStream stream(&tab, QIODevice::WriteOnly);
+        stream << qint64(QCoreApplication::applicationPid()) << quintptr(this);
+    }
+    data->setData(TabStrip::tabMimeType(), tab);
+
+    auto *drag = new QDrag(dragSource);
+    drag->setMimeData(data);
+    // The window is what is dragged, and nothing else follows the pointer
+    QPixmap nothing(1, 1);
+    nothing.fill(Qt::transparent);
+    drag->setPixmap(nothing);
+
+    // The pointer only comes over the window once it is let go, which may be
+    // seen before the drag has unwound
+    m_dropHotSpot = framed;
+    m_measureDrop = true;
+    drag->exec(Qt::MoveAction);
+
+    if (!self)
+        return;
+    QTimer::singleShot(kDropMeasureMs, self, [self] {
+        if (self)
+            self->m_measureDrop = false;
+    });
+    if (MainWindow *target = self->m_joinWindow.data()) {
+        self->m_joinWindow.clear();
+        target->adoptTabs(self, self->m_joinAt);
+        return;
+    }
+    // Let go anywhere else, it stays where it was dropped
+    self->raise();
+    self->activateWindow();
+}
+
+MainWindow *MainWindow::windowFromTabDrag(const QMimeData *data)
+{
+    if (!data || !data->hasFormat(TabStrip::tabMimeType()))
+        return nullptr;
+    const QByteArray bytes = data->data(TabStrip::tabMimeType());
+    QDataStream stream(bytes);
+    qint64 pid = 0;
+    quintptr address = 0;
+    stream >> pid >> address;
+    if (stream.status() != QDataStream::Ok || pid != QCoreApplication::applicationPid())
+        return nullptr;
+    // Only a window that is still open, never just an address
+    for (MainWindow *window : std::as_const(g_windows)) {
+        if (quintptr(window) == address)
+            return window;
+    }
+    return nullptr;
+}
+
+void MainWindow::adoptTabs(MainWindow *source, int at)
+{
+    if (!source || source == this)
+        return;
+    source->saveCurrentTab();
+    const QList<TabState> tabs = source->m_tabs;
+    const int current = source->m_currentTab;
+    at = qBound(0, at, int(m_tabs.size()));
+    for (int i = 0; i < tabs.size(); ++i)
+        insertTab(at + i, tabs.at(i), i == current);
+    source->m_absorbed = true;
+    source->close();
+    raise();
+    activateWindow();
 }
 
 void MainWindow::cycleTab(int step)
@@ -3037,13 +3329,16 @@ void MainWindow::resizeEvent(QResizeEvent *event)
 {
     QMainWindow::resizeEvent(event);
     QTimer::singleShot(0, this, &MainWindow::layoutTabJoin);
+    SessionStore::instance()->windowResized();
 }
 
 void MainWindow::changeEvent(QEvent *event)
 {
     QMainWindow::changeEvent(event);
-    if (event->type() == QEvent::WindowStateChange)
+    if (event->type() == QEvent::WindowStateChange) {
         QTimer::singleShot(0, this, &MainWindow::layoutTabJoin);
+        SessionStore::instance()->windowResized();
+    }
 }
 
 void MainWindow::showMountDialog()

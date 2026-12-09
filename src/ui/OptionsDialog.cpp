@@ -1,6 +1,7 @@
 #include "OptionsDialog.h"
 #include "Branding.h"
 #include "FrequentFolders.h"
+#include "SessionStore.h"
 #include "aero/icons.h"
 #include "Settings.h"
 #include "aero/text.h"
@@ -337,6 +338,9 @@ QWidget *OptionsDialog::buildViewTab()
     m_externalTabs = addCheck(files, tr("Open folders from other programs in a new tab"),
         tr("A folder another program asks for opens as a new tab in the window "
            "used last instead of in a window of its own."));
+    m_restoreWindows = addCheck(files, tr("Restore previous folder windows at logon"),
+        tr("Opens the folder windows and their tabs that were open when you "
+           "logged off."));
     m_notifyUnmounted = addCheck(files,
         tr("Suggest to mount unmounted drives"),
         tr("Shows a banner in Computer when a connected drive is not mounted. "
@@ -459,6 +463,7 @@ void OptionsDialog::load()
     m_notifyUnmounted->setCheckState(0, state(Settings::notifyUnmountedDrives()));
     m_alwaysShowTabs->setCheckState(0, state(Settings::alwaysShowTabs()));
     m_externalTabs->setCheckState(0, state(Settings::externalFoldersInTabs()));
+    m_restoreWindows->setCheckState(0, state(Settings::restoreFolderWindows()));
 
     const bool friendly = Branding::windowsFriendlyMode();
     m_friendlyMode->setCheckState(0, state(friendly));
@@ -493,6 +498,10 @@ void OptionsDialog::save()
     Settings::setNotifyUnmountedDrives(checked(m_notifyUnmounted));
     Settings::setAlwaysShowTabs(checked(m_alwaysShowTabs));
     Settings::setExternalFoldersInTabs(checked(m_externalTabs));
+    if (checked(m_restoreWindows) != Settings::restoreFolderWindows()) {
+        Settings::setRestoreFolderWindows(checked(m_restoreWindows));
+        SessionStore::instance()->settingChanged();
+    }
 
     Branding::setWindowsFriendlyMode(checked(m_friendlyMode));
     Branding::setUseWindowsNames(checked(m_windowsNames));
@@ -524,6 +533,7 @@ void OptionsDialog::restoreDefaults()
         m_notifyUnmounted->setCheckState(0, Qt::Checked);
         m_alwaysShowTabs->setCheckState(0, Qt::Checked);
         m_externalTabs->setCheckState(0, Qt::Unchecked);
+        m_restoreWindows->setCheckState(0, Qt::Unchecked);
         m_friendlyMode->setCheckState(0, Qt::Unchecked);
         m_windowsNames->setCheckState(0, Qt::Unchecked);
         break;

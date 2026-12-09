@@ -1094,7 +1094,7 @@ bool FileView::eventFilter(QObject *watched, QEvent *event)
         const QModelIndex flat =
             mapToFlat(view->indexAt(mouse->position().toPoint()), m_model->model());
         if (flat.isValid())
-            Q_EMIT middleClicked(flat);
+            Q_EMIT middleClicked(flat, mouse->modifiers());
         return true;
     }
 

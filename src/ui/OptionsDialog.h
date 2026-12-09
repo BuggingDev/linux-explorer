@@ -86,6 +86,7 @@ private:
     QTreeWidgetItem *m_notifyUnmounted = nullptr;
     QTreeWidgetItem *m_alwaysShowTabs = nullptr;
     QTreeWidgetItem *m_externalTabs = nullptr;
+    QTreeWidgetItem *m_restoreWindows = nullptr;
     QTreeWidgetItem *m_friendlyMode = nullptr;
     QTreeWidgetItem *m_windowsNames = nullptr;
 

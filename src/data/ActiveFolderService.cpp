@@ -10,3 +10,8 @@ QVariantMap ActiveFolderService::ActiveFolder() const
 {
     return MainWindow::activeFolder();
 }
+
+void ActiveFolderService::RestoreSession()
+{
+    MainWindow::restoreSession();
+}

@@ -46,8 +46,9 @@ Q_SIGNALS:
     void urlActivated(const QUrl &url);
     void newWindowRequested(const QUrl &url);
 
-    // A middle click, or the menu's Open in new tab, as in Windows 11
-    void newTabRequested(const QUrl &url);
+    // A middle click, or the menu's Open in new tab, as in Windows 11: behind
+    // the current tab, or brought forward for Shift and the middle button
+    void newTabRequested(const QUrl &url, bool activate);
 
     // From the recycle bin's context menu, the window owning the confirmation
     void emptyTrashRequested();

@@ -160,9 +160,22 @@ theirs. The selected tab joins the command bar below it.
   [TR][SOK].
 - Middle-clicking a folder, in the list or in the navigation pane, opens it in a
   tab in the background. So does Open in new tab. Windows 11 also does not
-  switch to the new tab [TC4437649][SOK][GR].
+  switch to the new tab [TC4437649][SOK][GR]. Holding Shift while
+  middle-clicking opens the tab in front, as in browsers.
 - Middle-clicking a tab closes it. Tabs can be dragged to reorder them [GR].
-  Dragging a tab off the row moves it to a new window.
+- Dragging a tab off the row moves it to a new window. The window comes up under
+  the pointer, holding the tab where it was held, and follows the pointer until
+  the button is let go. Dropped on another Explorer window's tab row, the tab
+  joins that window at the marked place. Dragging a window's only tab moves the
+  whole window, and dropping it on another window's row joins the two.
+  - Under Wayland a window cannot place itself. The drag carries the window
+    (xdg-toplevel-drag), through the drag data Qt reads for QMainWindow's
+    dock widgets. KWin places a window carried this way by its frame,
+    decoration included, so the point given to it is moved by the decoration's
+    size. The default is SMOD's; two drops that agree measure the decoration in
+    use and keep it.
+  - Under X11 the window is put under the pointer and handed to the window
+    manager's move.
 - The tab menu has New tab, Duplicate tab, Move tab to new window, Close tab,
   Close other tabs, Close tabs to the right and Reopen closed tab.
 - Double-clicking the empty part of the row opens a new tab, as in Internet
@@ -179,6 +192,33 @@ theirs. The selected tab joins the command bar below it.
 - Tabs are drawn by the program itself, using the colours of Windows 7's tabs: the
   resting tabs are partly see-through over the glass, the hovered tab is blue,
   and the close button turns red when the pointer is on it.
+
+## Restore previous folder windows at logon
+
+Windows 7 has this in Folder Options, View, off by default, and so does
+Explorer here. With it on, the folder windows open when the session ends come
+back at the next logon, each with its tabs and its size. The position comes back
+only under X11, Wayland not letting a window place itself.
+
+- While the setting is on, Explorer keeps an autostart entry,
+  `~/.config/autostart/linux-explorer-restore.desktop`, which runs
+  `explorer --restore` at logon. Turning the setting off removes the entry and
+  what was saved. If an Explorer is already running then, it is asked over D-Bus
+  to open the windows.
+- The windows are kept in `~/.local/share/explorer/explorer/session.json`,
+  written a second after a change. A search window comes back as the folder that
+  was searched. An elevated window comes back as the plain folder, so logon
+  never asks for a password. A folder that has been deleted or unmounted since
+  is left out.
+- A Plasma logout closes every window before it ends the session, which looks
+  just like the user closing them. So a closed window leaves the file only once
+  the process has outlived it by 15 seconds, and after its last window closes
+  the process stays that long before quitting. The end of the session takes the
+  process with it before then. Closing a tab, opening a window or going to
+  another folder is something the user did, and is written at once.
+- What a login leaves open waits for the next login's restore, however often
+  Explorer is started in between. A login is told from the one before by the
+  boot, logind's session and when the display server made its socket.
 
 ## Win+E
 

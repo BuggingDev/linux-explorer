@@ -884,7 +884,8 @@ void NavigationPane::showContextMenu(const QPoint &pos)
 
     if (url.isValid()) {
         menu.addAction(tr("Open"), this, [this, url] { Q_EMIT urlActivated(url); });
-        menu.addAction(tr("Open in new tab"), this, [this, url] { Q_EMIT newTabRequested(url); });
+        menu.addAction(tr("Open in new tab"), this,
+                       [this, url] { Q_EMIT newTabRequested(url, false); });
         menu.addAction(tr("Open in new window"), this,
                        [this, url] { Q_EMIT newWindowRequested(url); });
         menu.addSeparator();
@@ -1032,7 +1033,7 @@ bool NavigationPane::eventFilter(QObject *watched, QEvent *event)
             break;
         const QUrl url = urlForItem(item);
         if (url.isValid())
-            Q_EMIT newTabRequested(url);
+            Q_EMIT newTabRequested(url, mouse->modifiers().testFlag(Qt::ShiftModifier));
         return true;
     }
     case QEvent::MouseButtonRelease:

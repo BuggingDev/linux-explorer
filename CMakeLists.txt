@@ -52,6 +52,7 @@ add_executable(explorer
     src/data/ComputerInfo.cpp
     src/data/FileManagerService.cpp
     src/data/FrequentFolders.cpp
+    src/data/SessionStore.cpp
     src/data/ActiveFolderService.cpp
     src/data/MenuEntries.cpp
     src/data/Settings.cpp

@@ -58,6 +58,7 @@ BoolSetting s_notifyUnmountedDrives{"NotifyUnmountedDrives", true};
 BoolSetting s_alwaysShowTabs{"AlwaysShowTabs", true};
 BoolSetting s_externalFoldersInTabs{"ExternalFoldersInTabs", false};
 BoolSetting s_showFrequentFolders{"ShowFrequentFolders", true};
+BoolSetting s_restoreFolderWindows{"RestoreFolderWindows", false};
 
 // QSettings treats a slash as a group separator, so paths are percent encoded
 QString folderKey(const QUrl &url)
@@ -117,6 +118,17 @@ QByteArray headerState()
 void setHeaderState(const QByteArray &state)
 {
     QSettings().setValue(key("HeaderState"), state);
+}
+
+QPoint tabDragFrameOffset()
+{
+    // SMOD's border and caption, as measured on Win7Nux
+    return QSettings().value(key("TabDragFrameOffset"), QPoint(8, 30)).toPoint();
+}
+
+void setTabDragFrameOffset(const QPoint &offset)
+{
+    QSettings().setValue(key("TabDragFrameOffset"), offset);
 }
 
 bool showHiddenFiles()
@@ -187,6 +199,16 @@ bool externalFoldersInTabs()
 void setExternalFoldersInTabs(bool tabs)
 {
     s_externalFoldersInTabs.set(tabs);
+}
+
+bool restoreFolderWindows()
+{
+    return s_restoreFolderWindows.get();
+}
+
+void setRestoreFolderWindows(bool restore)
+{
+    s_restoreFolderWindows.set(restore);
 }
 
 bool showFrequentFolders()

@@ -4,6 +4,8 @@
 #include "Settings.h"
 
 #include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QList>
 #include <QMainWindow>
 #include <QPointer>
@@ -29,6 +31,7 @@ class QAction;
 class QActionGroup;
 class QDropEvent;
 class QMenu;
+class QMimeData;
 class QSplitter;
 class QStackedWidget;
 class QTimer;
@@ -65,6 +68,13 @@ public:
                                   const QString &startupId = QString());
 
     static int openWindowCount();
+
+    // Folder Options' Restore previous folder windows at logon: the windows
+    // and tabs the last session left open, each opened again. Returns how many
+    static int restoreSession();
+
+    // Every open window, its tabs and its size, as the session file keeps them
+    static QJsonArray sessionSnapshot();
 
     // The folder of the window the user is in, or left a moment ago, and the
     // items selected there, as local paths under "folder" and "selected".
@@ -211,8 +221,9 @@ private:
     // Folders and archives only, which is what Win7 offers the command on
     void openInNewWindow(const QList<KFileItem> &items);
 
-    // The same, each in a tab behind the current one
-    void openInNewTabs(const QList<KFileItem> &items);
+    // The same, each in a tab behind the current one, or the first brought
+    // forward when activated, as Shift with the middle button does in Windows
+    void openInNewTabs(const QList<KFileItem> &items, bool activate = false);
     // The flag decides which of the two menus below is shown
     void showContextMenu(const QPoint &globalPos, bool onItem);
     void showComputerContextMenu(const QUrl &url, const QPoint &globalPos);
@@ -337,6 +348,29 @@ private:
     void reopenClosedTab();
     void duplicateTab(int index);
     void moveTabToNewWindow(int index);
+
+    // The tab taken out into a new window, not shown yet, or null when it is
+    // the only one
+    MainWindow *detachTab(int index);
+
+    // A tab dragged off the strip: its window comes up under the pointer
+    // holding the tab where it was held, and follows until the button is let go
+    void tearOffTab(int index, const QPoint &grab);
+
+    // Carries this window under the pointer until the button comes up, the hot
+    // spot, in the window's own coordinates, staying under it. Dropped on
+    // another Explorer window's tabs, its tabs join that window
+    void followPointer(QWidget *dragSource, const QPoint &hotSpot);
+
+    // The window a tab drag carries, from its data, or null for any other drag
+    static MainWindow *windowFromTabDrag(const QMimeData *data);
+
+    // Every tab of the other window, put in here at the given place, and that
+    // window closed
+    void adoptTabs(MainWindow *source, int at);
+
+    // What the session file keeps of this window
+    QJsonObject sessionEntry() const;
     void cycleTab(int step);
     void showTabContextMenu(int index, const QPoint &globalPos);
     void updateTabLabel(int index);
@@ -354,6 +388,20 @@ private:
 
     // Most recently closed last, for Ctrl+Shift+T
     QList<TabState> m_closedTabs;
+
+    // Set by a window this one was dropped on, which takes its tabs once the
+    // drag carrying this window has finished
+    QPointer<MainWindow> m_joinWindow;
+    int m_joinAt = 0;
+
+    // Closed by giving its tabs to another window, which the session and the
+    // remembered window size take as no closing at all
+    bool m_absorbed = false;
+
+    // Where a drag that carried this window meant the pointer to be, until the
+    // pointer is first seen over it, which tells the decoration's size
+    QPoint m_dropHotSpot;
+    bool m_measureDrop = false;
 
     TabStrip *m_tabStrip = nullptr;
     QWidget  *m_tabJoin = nullptr;

@@ -3,6 +3,7 @@
 #include <QCommandLineParser>
 #include <QDir>
 #include <QEvent>
+#include <QEventLoopLocker>
 #include <QRegularExpression>
 #include <QStringList>
 #include <QTimer>
@@ -16,10 +17,10 @@
 #include "MenuEntries.h"
 #include "data/control/OldSettings.h"
 #include "RunDialog.h"
+#include "SessionStore.h"
 #include "Settings.h"
 #include <AeroQt/stylesheet.h>
 
-#include <algorithm>
 
 // Native scroll bars rather than the theme's skinned ones
 //
@@ -176,6 +177,12 @@ int main(int argc, char *argv[]) {
         QStringLiteral("Start without a window, to answer folder and reveal "
                        "requests from other programs over D-Bus."));
     parser.addOption(daemonOption);
+    // What the autostart entry Folder Options writes runs at logon
+    QCommandLineOption restoreOption(
+        QStringLiteral("restore"),
+        QStringLiteral("Open the folder windows that were open when the last "
+                       "session ended, if Folder Options is set to restore them."));
+    parser.addOption(restoreOption);
     parser.addPositionalArgument(
         QStringLiteral("url"),
         QStringLiteral("Folders to open, or files to reveal with --select."),
@@ -216,11 +223,17 @@ int main(int argc, char *argv[]) {
     // One Explorer per session, so a second launch hands its arguments to the
     // one holding the bus name and gets out of the way
     const bool daemon = parser.isSet(daemonOption);
+    const bool restore = parser.isSet(restoreOption);
     auto *service = new FileManagerService(&app);
     if (!service->claim()) {
         // The running instance answers the bus already
         if (daemon)
             return 0;
+        // An Explorer started before the logon's own did: it opens them
+        if (restore) {
+            FileManagerService::forwardRestore();
+            return 0;
+        }
         if (FileManagerService::forward(uris, reveal))
             return 0;
         // The running instance did not answer, so open a window here
@@ -244,18 +257,28 @@ int main(int argc, char *argv[]) {
     Aero::MenuButton::setPillArt(QLatin1String(Explorer::Art::CommandHover),
                                  QLatin1String(Explorer::Art::CommandPress));
 
+    // Read before any window opens, what the last login left open waiting
+    // for the logon's --restore
+    SessionStore::instance()->setSnapshot(&MainWindow::sessionSnapshot);
+
+    // A logout closes the windows first and ends the session a moment later,
+    // so the process stays a while after its last window: the session store
+    // lets a closed window go only once the process outlives it. A folder
+    // asked for meanwhile opens in this process, which still owns the names
+    QObject::connect(&app, &QGuiApplication::lastWindowClosed, &app, [] {
+        auto *stay = new QEventLoopLocker;
+        QTimer::singleShot(FileManagerService::kDaemonIdleMs, [stay] { delete stay; });
+    });
+
+    if (restore)
+        MainWindow::restoreSession();
+
     // No window until the call the bus started this for arrives, and none at
-    // all if it never does: then there is nothing to show and nothing to quit
-    if (daemon) {
-        QTimer::singleShot(FileManagerService::kDaemonIdleMs, &app, [] {
-            const QWidgetList windows = QApplication::topLevelWidgets();
-            const bool shown = std::any_of(windows.cbegin(), windows.cend(),
-                                           [](const QWidget *window) {
-                return window->isVisible();
-            });
-            if (!shown)
-                QCoreApplication::quit();
-        });
+    // all if it never does, or if there was nothing to restore: the process
+    // then quits once the wait is over, as it does after its last window
+    if (daemon || restore) {
+        auto *stay = new QEventLoopLocker;
+        QTimer::singleShot(FileManagerService::kDaemonIdleMs, [stay] { delete stay; });
         return app.exec();
     }
 
