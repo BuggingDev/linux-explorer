@@ -51,6 +51,7 @@
 #include <QCompleter>
 #include <QCursor>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFileSystemModel>
 #include <QFrame>
@@ -116,6 +117,52 @@ constexpr int kMaxRecentEntries = 15;
 // In creation order, and owning nothing, windows deleting themselves on close
 QList<MainWindow *> g_windows;
 
+// The window that had the focus last, and since when Explorer has had none
+QPointer<MainWindow> g_lastFocused;
+QElapsedTimer g_focusLeft;
+
+// How long after Explorer lost the focus its last window still counts as the
+// one the user is in: a launcher's own window takes the focus as it opens
+constexpr int kRecentFocusMs = 1500;
+
+// So a selection of thousands does not flood the answer
+constexpr int kMaxReportedSelection = 200;
+
+// The browser window a window of Explorer's belongs to: itself, or the one a
+// dialog was raised over
+MainWindow *mainWindowFor(QWindow *window)
+{
+    if (!window)
+        return nullptr;
+    const QWidgetList tops = QApplication::topLevelWidgets();
+    for (QWidget *top : tops) {
+        if (top->windowHandle() != window)
+            continue;
+        for (QWidget *widget = top; widget; widget = widget->parentWidget()) {
+            if (auto *main = qobject_cast<MainWindow *>(widget))
+                return main;
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
+void trackFocus()
+{
+    static bool tracking = false;
+    if (tracking)
+        return;
+    tracking = true;
+    QObject::connect(qApp, &QGuiApplication::focusWindowChanged, qApp, [](QWindow *focus) {
+        if (!focus) {
+            g_focusLeft.start();
+            return;
+        }
+        g_focusLeft.invalidate();
+        g_lastFocused = mainWindowFor(focus);
+    });
+}
+
 // Where a window may go in the current mode: with the Control Panel alone every
 // location is its home page, and with it turned off its pages are Computer
 QUrl locationForMode(const QUrl &url)
@@ -158,6 +205,32 @@ QUrl controlPanelFromTyped(const QString &text)
 int MainWindow::openWindowCount()
 {
     return g_windows.size();
+}
+
+QVariantMap MainWindow::activeFolder()
+{
+    MainWindow *window = mainWindowFor(QGuiApplication::focusWindow());
+    if (!window && !QGuiApplication::focusWindow() && g_lastFocused && g_focusLeft.isValid()
+        && g_focusLeft.elapsed() < kRecentFocusMs)
+        window = g_lastFocused;
+
+    QVariantMap answer;
+    // A folder's URL ends with a slash, which its items' paths would not match
+    const QUrl url = window ? window->currentUrl().adjusted(QUrl::StripTrailingSlash) : QUrl();
+    if (!url.isLocalFile())
+        return answer;
+    answer.insert(QStringLiteral("folder"), url.toLocalFile());
+
+    QStringList selected;
+    const QList<QUrl> urls = window->selectedUrls();
+    for (const QUrl &item : urls) {
+        if (selected.size() == kMaxReportedSelection)
+            break;
+        if (item.isLocalFile())
+            selected.append(item.toLocalFile());
+    }
+    answer.insert(QStringLiteral("selected"), selected);
+    return answer;
 }
 
 MainWindow *MainWindow::openWindow(const QUrl &folder, const QList<QUrl> &selection,
@@ -379,6 +452,7 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     m_computerModel = new ComputerModel(m_places->placesModel(), this);
 
     g_windows.append(this);
+    trackFocus();
 
     setAttribute(Qt::WA_DeleteOnClose);
     setMinimumSize(700, 460);

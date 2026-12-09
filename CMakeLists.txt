@@ -50,6 +50,7 @@ add_executable(explorer
     src/data/Branding.cpp
     src/data/ComputerInfo.cpp
     src/data/FileManagerService.cpp
+    src/data/ActiveFolderService.cpp
     src/data/MenuEntries.cpp
     src/data/Settings.cpp
     src/model/Archives.cpp

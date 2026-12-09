@@ -9,6 +9,7 @@
 #include <QPointer>
 #include <QSoundEffect>
 #include <QUrl>
+#include <QVariantMap>
 
 #include <KFileItem>
 
@@ -63,6 +64,12 @@ public:
                                   const QString &startupId = QString());
 
     static int openWindowCount();
+
+    // The folder of the window the user is in, or left a moment ago, and the
+    // items selected there, as local paths under "folder" and "selected".
+    // Empty when no Explorer window had the focus, so a launcher that takes the
+    // focus as it opens over Explorer can still act on the folder in view
+    static QVariantMap activeFolder();
 
     // A reveal request usually arrives while the folder is still being read
     void selectOnArrival(const QList<QUrl> &urls);

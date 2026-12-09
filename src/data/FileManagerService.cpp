@@ -1,4 +1,5 @@
 #include "FileManagerService.h"
+#include "ActiveFolderService.h"
 #include "FileOps.h"
 #include "MainWindow.h"
 
@@ -71,6 +72,10 @@ bool FileManagerService::claim()
         return false;
 
     bus.registerObject(kObjectPath, this, QDBusConnection::ExportAllSlots);
+
+    // Launchers ask the primary instance which folder the user is in
+    bus.registerObject(ActiveFolderService::objectPath(), new ActiveFolderService(this),
+                       QDBusConnection::ExportAllSlots);
 
     // Replacement allowed, so another file manager can take it over without a
     // restart, and failure here is ordinary
