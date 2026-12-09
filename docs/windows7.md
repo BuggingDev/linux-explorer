@@ -124,6 +124,61 @@ Pixel sizes were measured on the 96 DPI Windows 7 screenshots listed under
 - KDE's Recent Locations place is shown as Recent Places.
 - The four libraries are always shown when their folders exist, whether or not
   they are bookmarked. A library hidden in the places panel stays hidden.
+- Windows 7 has no frequent folders. This fork adds the Quick access list from
+  Windows 10 and 11 to Favorites, drawn in the Windows 7 style [FEW][QA3932110]:
+  - Pinned folders come first. They are the places from the places panel, so
+    file dialogs show them too. Each has a pin on the right of its row.
+  - The folders used most come next, at most ten. Staying in a folder for three
+    seconds counts as a use, and so does opening a file from it. Each use adds 1
+    to the folder's score, and a score halves every week. A folder shows once its
+    score reaches about 2, for example after two uses this week.
+  - The pin on a row pins or unpins it. It is upright on a pinned folder, and on a
+    frequent folder it shows tilted while the pointer is over the row. The pin
+    is drawn like Windows 7's jump list pin.
+  - The right-click menu has Pin to Favorites, Unpin from Favorites and Remove
+    from Favorites. A removed folder stays off the list until the history is
+    cleared.
+  - The Favorites heading menu has Add current location to Favorites (as on
+    Windows 7), Show frequently used folders and Clear frequently used folders.
+    Folders dropped on the heading are pinned.
+  - Folder Options, General, has a Privacy group like Windows 10's: Show frequently used folders in
+    Favorites, and Clear File Explorer history [QA4167519][GH].
+  - The list is saved in `~/.local/share/explorer/explorer/frequent-folders.json`.
+
+## Tabs
+
+Windows 7 has no Explorer tabs, but Windows 11 does. The tab row sits on the glass
+under the address bar, where Internet Explorer 8 and the Windows 7 tab add-ons put
+theirs. The selected tab joins the command bar below it.
+
+- Ctrl+T opens a new tab on the Computer page and switches to it [TR][W11IO].
+- Ctrl+W or Ctrl+F4 closes the tab [TR][SOK]. Closing the last tab closes the
+  window. Ctrl+Shift+T reopens the last closed tab. Windows does not have this
+  key; Dolphin and browsers do.
+- Ctrl+Tab and Ctrl+Page Down go to the next tab, and Ctrl+Shift+Tab and Ctrl+Page Up go
+  to the previous one. Ctrl+1 to Ctrl+8 go to that tab, and Ctrl+9 goes to the last
+  [TR][SOK].
+- Middle-clicking a folder, in the list or in the navigation pane, opens it in a
+  tab in the background. So does Open in new tab. Windows 11 also does not
+  switch to the new tab [TC4437649][SOK][GR].
+- Middle-clicking a tab closes it. Tabs can be dragged to reorder them [GR].
+  Dragging a tab off the row moves it to a new window.
+- The tab menu has New tab, Duplicate tab, Move tab to new window, Close tab,
+  Close other tabs, Close tabs to the right and Reopen closed tab.
+- Double-clicking the empty part of the row opens a new tab, as in Internet
+  Explorer.
+- Files dragged onto a tab switch to it after a moment. Dropped on a tab, they
+  go to that tab's folder.
+- Each tab keeps its own Back and Forward history, selection and scroll position.
+- A folder another program asks for is shown in a tab that already has it open. Folder
+  Options, View, has two settings:
+  - Always show tabs: on by default. When it is off, the row shows only
+    when there is more than one tab, so one folder looks as it does on Windows 7.
+  - Open folders from other programs in a new tab: off by default. When it is
+    on, such a folder opens as a new tab in the window used last.
+- Tabs are drawn by the program itself, using the colours of Windows 7's tabs: the
+  resting tabs are partly see-through over the glass, the hovered tab is blue,
+  and the close button turns red when the pointer is on it.
 
 ## Win+E
 
@@ -150,6 +205,30 @@ Pixel sizes were measured on the 96 DPI Windows 7 screenshots listed under
   https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-strformatbytesizew
 - **[DUM]** Dummies, "How to Use Windows 7's Computer Window":
   https://www.dummies.com/article/technology/computers/operating-systems/windows/windows-10/how-use-windows-7s-computer-window-195215/
+- **[FEW]** Microsoft Support, "File Explorer in Windows":
+  https://support.microsoft.com/en-us/windows/experience/fileexplorer/file-explorer-in-windows
+- **[QA3932110]** Microsoft Q&A, "Why do multiple folders sometimes get added as
+  pinned folders in Quick access": Quick access also lists the folders opened
+  often:
+  https://learn.microsoft.com/en-us/answers/questions/3932110/why-do-multiple-folders-sometimes-get-added-as-pin
+- **[QA4167519]** Microsoft Q&A, "How to stop folders from automatically adding
+  into Quick access", which covers Folder Options, Privacy and Clear:
+  https://learn.microsoft.com/en-us/answers/questions/4167519/how-to-stop-folders-from-automatically-adding-into
+- **[GH]** gHacks, "Stop Quick Access Adding Folders in Windows 10/11":
+  https://www.ghacks.net/2022/02/28/how-to-block-quick-access-from-displaying-folders-and-files-dynamically-in-windows-10-and-11/
+- **[TC4437649]** Microsoft Community Hub, "File explorer open tabs behaviour":
+  Open in new tab and middle click open the tab in the background, by design:
+  https://techcommunity.microsoft.com/discussions/windows11/file-explorer-open-tabs-behaviour/4437649
+- **[TR]** TechRadar, "How to use File Explorer's new tabs in Windows 11's new
+  update":
+  https://www.techradar.com/how-to/how-to-use-file-explorers-new-tabs-in-windows-11s-new-update
+- **[SOK]** SoftwareOK, "Which keyboard shortcuts work with File Explorer tabs":
+  https://www.softwareok.com/quick-faq/windows-11/which-keyboard-shortcuts-work-with-file-explorer-tabs/
+- **[GR]** Geek Rewind, "How to Open Folders in New Tabs in Windows 11 File
+  Explorer":
+  https://geekrewind.com/how-to-open-folders-in-new-tabs-in-windows-11-file-explorer/
+- **[W11IO]** Windows 11 Field Guide, "File Explorer Tabs Windows 11":
+  https://windows11.io/file-explorer-tabs-windows-11/
 - **[SU605733]** Super User question 605733. Its title names the Portable
   Devices group:
   https://superuser.com/questions/605733/how-do-i-eject-the-media-devices-or-phones-that-are-group-under-the-portable-dev

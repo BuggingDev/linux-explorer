@@ -1,5 +1,6 @@
 #include "OptionsDialog.h"
 #include "Branding.h"
+#include "FrequentFolders.h"
 #include "aero/icons.h"
 #include "Settings.h"
 #include "aero/text.h"
@@ -143,6 +144,7 @@ OptionsDialog::OptionsDialog(QWidget *parent)
         connect(button, &QRadioButton::toggled, this, touched);
     }
     connect(m_includeSubfolders, &QCheckBox::toggled, this, touched);
+    connect(m_showFrequent, &QCheckBox::toggled, this, touched);
     connect(m_advanced, &QTreeWidget::itemChanged, this, touched);
 
     // The larger of Windows' size and what the layout needs, since a wider font
@@ -189,6 +191,35 @@ QWidget *OptionsDialog::buildGeneralTab()
     programs->layout()->addWidget(
         illustrated(Aero::themeIcon({"preferences-system"}), programChoices));
     layout->addWidget(programs);
+
+    // Windows 10's Privacy group, for the folders Favorites lists on its own
+    QGroupBox *privacy = group(tr("Privacy"));
+    m_showFrequent = check(tr("Show frequently used folders in Favorites"));
+    auto *clearRow = new QHBoxLayout;
+    clearRow->setContentsMargins(0, 0, 0, 0);
+    auto *clearLabel = new QLabel(tr("Clear File Explorer history"));
+    Aero::setPointSize(clearLabel, 9);
+    auto *clear = new QPushButton(tr("Clear"));
+    Aero::setPointSize(clear, 9);
+    clear->setMinimumWidth(80);
+    clearRow->addWidget(clearLabel);
+    clearRow->addStretch(1);
+    clearRow->addWidget(clear);
+    auto *privacyColumn = new QWidget;
+    auto *privacyLayout = new QVBoxLayout(privacyColumn);
+    privacyLayout->setContentsMargins(0, 0, 0, 0);
+    privacyLayout->setSpacing(4);
+    privacyLayout->addWidget(m_showFrequent);
+    privacyLayout->addLayout(clearRow);
+    privacy->layout()->addWidget(
+        illustrated(Aero::themeIcon({"document-open-recent", "folder"}), privacyColumn));
+    layout->addWidget(privacy);
+
+    // At once, as in Windows, there being nothing for Cancel to put back
+    connect(clear, &QPushButton::clicked, this, [clear] {
+        FrequentFolders::instance()->clear();
+        clear->setEnabled(false);
+    });
 
     layout->addStretch(1);
     layout->addLayout(buildRestoreDefaultsRow());
@@ -300,6 +331,12 @@ QWidget *OptionsDialog::buildViewTab()
     m_checkBoxes = addCheck(files, tr("Use check boxes to select items"),
         tr("Puts a tick box on each item so several can be picked without "
            "holding Ctrl."));
+    m_alwaysShowTabs = addCheck(files, tr("Always show tabs"),
+        tr("Keeps the row of tabs under the address bar with one folder open. "
+           "With this off the row comes up once a second tab is opened."));
+    m_externalTabs = addCheck(files, tr("Open folders from other programs in a new tab"),
+        tr("A folder another program asks for opens as a new tab in the window "
+           "used last instead of in a window of its own."));
     m_notifyUnmounted = addCheck(files,
         tr("Suggest to mount unmounted drives"),
         tr("Shows a banner in Computer when a connected drive is not mounted. "
@@ -408,6 +445,7 @@ void OptionsDialog::load()
     m_modeBoth->setChecked(mode == Settings::AppMode::Both);
     m_modeExplorer->setChecked(mode == Settings::AppMode::ExplorerOnly);
     m_modeControlPanel->setChecked(mode == Settings::AppMode::ControlPanelOnly);
+    m_showFrequent->setChecked(Settings::showFrequentFolders());
 
     const auto state = [](bool on) {
         return on ? Qt::Checked : Qt::Unchecked;
@@ -419,6 +457,8 @@ void OptionsDialog::load()
     m_checkBoxes->setCheckState(0, state(Settings::useCheckBoxes()));
     m_alwaysShowMenus->setCheckState(0, state(Settings::alwaysShowMenus()));
     m_notifyUnmounted->setCheckState(0, state(Settings::notifyUnmountedDrives()));
+    m_alwaysShowTabs->setCheckState(0, state(Settings::alwaysShowTabs()));
+    m_externalTabs->setCheckState(0, state(Settings::externalFoldersInTabs()));
 
     const bool friendly = Branding::windowsFriendlyMode();
     m_friendlyMode->setCheckState(0, state(friendly));
@@ -441,6 +481,7 @@ void OptionsDialog::save()
     if (m_modeControlPanel->isChecked())
         mode = Settings::AppMode::ControlPanelOnly;
     Settings::setAppMode(mode);
+    Settings::setShowFrequentFolders(m_showFrequent->isChecked());
 
     const auto checked = [](QTreeWidgetItem *item) {
         return item->checkState(0) == Qt::Checked;
@@ -450,6 +491,8 @@ void OptionsDialog::save()
     Settings::setUseCheckBoxes(checked(m_checkBoxes));
     Settings::setAlwaysShowMenus(checked(m_alwaysShowMenus));
     Settings::setNotifyUnmountedDrives(checked(m_notifyUnmounted));
+    Settings::setAlwaysShowTabs(checked(m_alwaysShowTabs));
+    Settings::setExternalFoldersInTabs(checked(m_externalTabs));
 
     Branding::setWindowsFriendlyMode(checked(m_friendlyMode));
     Branding::setUseWindowsNames(checked(m_windowsNames));
@@ -468,6 +511,7 @@ void OptionsDialog::restoreDefaults()
         m_sameWindow->setChecked(true);
         m_doubleClick->setChecked(true);
         m_modeBoth->setChecked(true);
+        m_showFrequent->setChecked(true);
         break;
 
     case 1:
@@ -478,6 +522,8 @@ void OptionsDialog::restoreDefaults()
         m_checkBoxes->setCheckState(0, Qt::Unchecked);
         m_alwaysShowMenus->setCheckState(0, Qt::Unchecked);
         m_notifyUnmounted->setCheckState(0, Qt::Checked);
+        m_alwaysShowTabs->setCheckState(0, Qt::Checked);
+        m_externalTabs->setCheckState(0, Qt::Unchecked);
         m_friendlyMode->setCheckState(0, Qt::Unchecked);
         m_windowsNames->setCheckState(0, Qt::Unchecked);
         break;

@@ -55,6 +55,9 @@ BoolSetting s_singleClickToOpen{"SingleClickToOpen", false};
 BoolSetting s_searchFileContents{"SearchFileContents", false};
 BoolSetting s_searchSubfolders{"SearchSubfolders", true};
 BoolSetting s_notifyUnmountedDrives{"NotifyUnmountedDrives", true};
+BoolSetting s_alwaysShowTabs{"AlwaysShowTabs", true};
+BoolSetting s_externalFoldersInTabs{"ExternalFoldersInTabs", false};
+BoolSetting s_showFrequentFolders{"ShowFrequentFolders", true};
 
 // QSettings treats a slash as a group separator, so paths are percent encoded
 QString folderKey(const QUrl &url)
@@ -164,6 +167,36 @@ bool browseInNewWindow()
 void setBrowseInNewWindow(bool separate)
 {
     s_browseInNewWindow.set(separate);
+}
+
+bool alwaysShowTabs()
+{
+    return s_alwaysShowTabs.get();
+}
+
+void setAlwaysShowTabs(bool show)
+{
+    s_alwaysShowTabs.set(show);
+}
+
+bool externalFoldersInTabs()
+{
+    return s_externalFoldersInTabs.get();
+}
+
+void setExternalFoldersInTabs(bool tabs)
+{
+    s_externalFoldersInTabs.set(tabs);
+}
+
+bool showFrequentFolders()
+{
+    return s_showFrequentFolders.get();
+}
+
+void setShowFrequentFolders(bool show)
+{
+    s_showFrequentFolders.set(show);
 }
 
 bool singleClickToOpen()

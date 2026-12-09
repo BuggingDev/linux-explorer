@@ -22,6 +22,8 @@
 #include "NavigationPane.h"
 #include "PreviewPane.h"
 #include "Settings.h"
+#include "FrequentFolders.h"
+#include "TabStrip.h"
 #include "Win7Format.h"
 #include "aero/arrows.h"
 #include "aero/buttons.h"
@@ -67,9 +69,11 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QProgressBar>
 #include <QPropertyAnimation>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
@@ -113,6 +117,29 @@ constexpr int kNotificationSlideDuration = 180;
 constexpr int kMaxCrumbMenuEntries = 60;
 
 constexpr int kMaxRecentEntries = 15;
+
+// How many closed tabs Ctrl+Shift+T can bring back
+constexpr int kMaxClosedTabs = 25;
+
+// How long the window has to stay on a folder for it to count as used
+constexpr int kDwellMs = 3000;
+
+// The frame line under the selected tab, painted over in the tab's own colours
+// so the tab runs on into the command bar as Windows 7's tabs run into the page
+class TabJoin : public QWidget {
+public:
+    using QWidget::QWidget;
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.fillRect(rect(), TabStrip::selectedFill());
+        painter.setPen(TabStrip::selectedBorder());
+        painter.drawLine(0, 0, 0, height() - 1);
+        painter.drawLine(width() - 1, 0, width() - 1, height() - 1);
+    }
+};
 
 // In creation order, and owning nothing, windows deleting themselves on close
 QList<MainWindow *> g_windows;
@@ -253,13 +280,19 @@ MainWindow *MainWindow::openWindow(const QUrl &folder, const QList<QUrl> &select
     target = allowed;
 
     // Two reveal requests for the same folder should end up as one window with
-    // both files showing
+    // both files showing, and a tab already on the folder is brought forward
     MainWindow *window = nullptr;
     for (MainWindow *candidate : std::as_const(g_windows)) {
-        if (candidate->currentUrl().matches(target, QUrl::StripTrailingSlash)) {
+        const int tab = candidate->tabShowing(target);
+        if (tab >= 0) {
             window = candidate;
+            candidate->switchToTab(tab);
             break;
         }
+    }
+    if (!window && Settings::externalFoldersInTabs() && !g_windows.isEmpty()) {
+        window = g_lastFocused ? g_lastFocused.data() : g_windows.last();
+        window->openInNewTab(target, true);
     }
     if (!window) {
         window = new MainWindow(target);
@@ -500,6 +533,48 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     setAttribute(Qt::WA_NoSystemBackground, true);
     Aero::makeInsetWindow(this, central, m_navBar, nullptr);
 
+    // Over the frame the inset call paints, so a child of the window itself
+    m_tabJoin = new TabJoin(this);
+    m_tabJoin->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_tabJoin->hide();
+    m_navBar->installEventFilter(this);
+
+    connect(m_tabStrip, &TabStrip::tabClicked, this, &MainWindow::switchToTab);
+    connect(m_tabStrip, &TabStrip::closeRequested, this, &MainWindow::closeTab);
+    connect(m_tabStrip, &TabStrip::newTabRequested, this, &MainWindow::newTab);
+    connect(m_tabStrip, &TabStrip::contextMenuRequested,
+            this, &MainWindow::showTabContextMenu);
+    connect(m_tabStrip, &TabStrip::currentTabMoved, this, &MainWindow::layoutTabJoin);
+    connect(m_tabStrip, &TabStrip::tabMoved, this, [this](int from, int to) {
+        // The strip has already moved its own entry and selected the tab
+        m_tabs.move(from, to);
+        if (m_currentTab == from)
+            m_currentTab = to;
+        else if (from < m_currentTab && to >= m_currentTab)
+            --m_currentTab;
+        else if (from > m_currentTab && to <= m_currentTab)
+            ++m_currentTab;
+    });
+    connect(m_tabStrip, &TabStrip::tearOffRequested, this,
+            [this](int index, const QPoint &) { moveTabToNewWindow(index); });
+    connect(m_tabStrip, &TabStrip::tabDropped, this, [this](QDropEvent *event, int index) {
+        const QUrl destination = tabUrl(index);
+        // Neither Computer nor the Control Panel is somewhere files can go
+        if (!destination.isValid() || Locations::isComputer(destination)
+            || Locations::isControlPanel(destination) || Locations::isSearch(destination)) {
+            event->ignore();
+            return;
+        }
+        handleDrop(event, destination);
+    });
+
+    m_dwellTimer = new QTimer(this);
+    m_dwellTimer->setSingleShot(true);
+    m_dwellTimer->setInterval(kDwellMs);
+    connect(m_dwellTimer, &QTimer::timeout, this, [this] {
+        FrequentFolders::instance()->noteUse(m_dwellUrl);
+    });
+
     setupShortcuts();
 
     // The whole application, so the side buttons navigate wherever the pointer
@@ -509,6 +584,8 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     connect(m_places, &NavigationPane::urlActivated, this, &MainWindow::navigateTo);
     connect(m_places, &NavigationPane::newWindowRequested,
             this, &MainWindow::openNewWindow);
+    connect(m_places, &NavigationPane::newTabRequested, this,
+            [this](const QUrl &url) { openInNewTab(url, false); });
     connect(m_places, &NavigationPane::emptyTrashRequested, this,
             [this] { FileOps::emptyTrash(this); });
     connect(m_places, &NavigationPane::connectDrivesRequested,
@@ -567,6 +644,10 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
             m_stack->setCurrentWidget(m_listPage);
         // Last chance for a reveal naming something not in this folder
         applyPendingSelection(true);
+        if (m_pendingScroll >= 0) {
+            m_fileView->setScrollPosition(m_pendingScroll);
+            m_pendingScroll = -1;
+        }
         updateDetailsPane();
         updateListMessage();
     });
@@ -640,8 +721,12 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     // can still send it somewhere other than where it was asked to open
     const QUrl start = locationForMode(startUrl);
     m_pendingModeRedirect = !start.matches(startUrl, QUrl::StripTrailingSlash);
+    m_tabs.append(TabState{});
+    m_currentTab = 0;
+    m_tabStrip->insertTab(0, QIcon(), QString(), QString());
     pushHistory(start);
     showLocation(start);
+    updateTabStripVisibility();
 }
 
 // The window class a decoration theme matches on is the app id, which Qt reads
@@ -710,6 +795,9 @@ void MainWindow::buildActions()
     };
 
     m_actOpen = fileAction(tr("Open"), [this] { openItems(selectedItems()); });
+    m_actOpenNewTab = fileAction(tr("Open in new tab"), [this] {
+        openInNewTabs(selectedItems());
+    });
     m_actOpenNewWindow = fileAction(tr("Open in new window"), [this] {
         openInNewWindow(selectedItems());
     });
@@ -785,7 +873,17 @@ void MainWindow::buildActions()
     m_actNewWindow = windowAction(tr("New window"), [this] {
         openNewWindow(currentUrl());
     }, QKeySequence::New);
-    m_actClose = windowAction(tr("Close"), [this] { close(); }, QKeySequence::Close);
+    // Ctrl+W closes the tab, as in Windows 11, and the window with its last
+    m_actNewTab = windowAction(tr("New tab"), &MainWindow::newTab,
+                               QKeySequence(Qt::CTRL | Qt::Key_T));
+    m_actCloseTab = windowAction(tr("Close tab"), [this] { closeTab(m_currentTab); });
+    m_actCloseTab->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_W),
+                                 QKeySequence(Qt::CTRL | Qt::Key_F4)});
+    addAction(m_actCloseTab);
+    m_actReopenTab = windowAction(tr("Reopen closed tab"), &MainWindow::reopenClosedTab,
+                                  QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_T));
+    m_actReopenTab->setEnabled(false);
+    m_actClose = windowAction(tr("Close"), [this] { close(); });
     m_actUp = windowAction(tr("Up one level"), &MainWindow::goUp,
                            QKeySequence(Qt::ALT | Qt::Key_Up));
     m_actConnectDrives = windowAction(tr("Connect drives..."),
@@ -933,6 +1031,7 @@ void MainWindow::buildMenuBar()
     file->addAction(m_newFileMenu);
     file->addSeparator();
     file->addAction(m_actOpen);
+    file->addAction(m_actOpenNewTab);
     file->addAction(m_actOpenNewWindow);
     file->addAction(m_actOpenWith);
     file->addSeparator();
@@ -943,6 +1042,10 @@ void MainWindow::buildMenuBar()
     file->addAction(m_actProperties);
     file->addSeparator();
     file->addAction(m_actNewWindow);
+    file->addAction(m_actNewTab);
+    file->addAction(m_actReopenTab);
+    file->addSeparator();
+    file->addAction(m_actCloseTab);
     file->addAction(m_actClose);
 
     QMenu *edit = bar->addMenu(tr("&Edit"));
@@ -1035,6 +1138,22 @@ void MainWindow::setupShortcuts()
     add({QKeySequence(Qt::CTRL | Qt::Key_E), QKeySequence(Qt::CTRL | Qt::Key_F),
          QKeySequence(Qt::Key_F3)},
         &MainWindow::focusSearchBox);
+
+    // Windows 11's tab keys, Ctrl+9 being the last tab whatever the count
+    add({QKeySequence(Qt::CTRL | Qt::Key_Tab), QKeySequence(Qt::CTRL | Qt::Key_PageDown)},
+        [this] { cycleTab(1); });
+    add({QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab),
+         QKeySequence(Qt::CTRL | Qt::Key_Backtab),
+         QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Backtab),
+         QKeySequence(Qt::CTRL | Qt::Key_PageUp)},
+        [this] { cycleTab(-1); });
+    for (int digit = 1; digit <= 9; ++digit) {
+        add({QKeySequence(Qt::CTRL | Qt::Key(Qt::Key_0 + digit))}, [this, digit] {
+            const int index = digit == 9 ? int(m_tabs.size()) - 1 : digit - 1;
+            if (index < m_tabs.size())
+                switchToTab(index);
+        });
+    }
 
     add({QKeySequence(Qt::Key_F6)}, [this] { cyclePanes(true); });
     add({QKeySequence(Qt::SHIFT | Qt::Key_F6)}, [this] { cyclePanes(false); });
@@ -1153,9 +1272,16 @@ void MainWindow::cyclePanes(bool forward)
 
 void MainWindow::buildNavigationBar()
 {
+    // The address row with the tab strip under it, both on the glass
     m_navBar = new QWidget;
-    m_navBar->setFixedHeight(34);
-    auto *layout = new QHBoxLayout(m_navBar);
+    auto *navColumn = new QVBoxLayout(m_navBar);
+    navColumn->setContentsMargins(0, 0, 0, 0);
+    navColumn->setSpacing(0);
+
+    auto *navRow = new QWidget;
+    navRow->setFixedHeight(34);
+    navColumn->addWidget(navRow);
+    auto *layout = new QHBoxLayout(navRow);
     layout->setContentsMargins(4, 3, 6, 3);
     layout->setSpacing(2);
 
@@ -1320,6 +1446,9 @@ void MainWindow::buildNavigationBar()
     connect(m_searchBox, &QLineEdit::returnPressed, this, &MainWindow::startSearch);
 
     layout->addWidget(m_searchBox);
+
+    m_tabStrip = new TabStrip;
+    navColumn->addWidget(m_tabStrip);
 }
 
 void MainWindow::finishPathProgress()
@@ -2088,7 +2217,7 @@ QWidget *MainWindow::buildBody()
     connect(m_fileView, &FileView::middleClicked, this, [this](const QModelIndex &index) {
         const KFileItem item = m_model->itemForIndex(index);
         if (!item.isNull())
-            openInNewWindow({item});
+            openInNewTabs({item});
     });
     connect(m_fileView, &FileView::contextMenuRequested,
             this, &MainWindow::showContextMenu);
@@ -2266,6 +2395,11 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
     if (watched == m_pathBox && event->type() == QEvent::Resize)
         layoutPathProgress();
 
+    // The glass grew or shrank with the tab strip, moving the frame line, and
+    // the inset call sets the new margins only after this resize
+    if (watched == m_navBar && event->type() == QEvent::Resize)
+        QTimer::singleShot(0, this, &MainWindow::layoutTabJoin);
+
     if (m_pathEdit && watched == m_pathEdit) {
         if (event->type() == QEvent::KeyPress) {
             auto *key = static_cast<QKeyEvent *>(event);
@@ -2375,12 +2509,19 @@ void MainWindow::showLocation(const QUrl &url)
                             && !Locations::isControlPanel(url));
 
     updateWindowTitle();
+    updateTabLabel(m_currentTab);
     updateDetailsPane();
     updateListMessage();
     updateNotification();
     updateSearchAgainBar();
     updateActionStates();
     rebuildContextualCommands();
+
+    m_dwellTimer->stop();
+    if (url.isLocalFile()) {
+        m_dwellUrl = url;
+        m_dwellTimer->start();
+    }
 }
 
 void MainWindow::navigateTo(const QUrl &url)
@@ -2572,6 +2713,339 @@ void MainWindow::openNewWindow(const QUrl &url)
     window->show();
 }
 
+QUrl MainWindow::startLocation()
+{
+    if (Settings::appMode() == Settings::AppMode::ControlPanelOnly)
+        return Locations::controlPanel();
+    return Locations::computer();
+}
+
+QUrl MainWindow::tabUrl(int index) const
+{
+    if (index == m_currentTab)
+        return currentUrl();
+    if (index < 0 || index >= m_tabs.size())
+        return {};
+    const TabState &state = m_tabs.at(index);
+    if (state.historyIndex < 0 || state.historyIndex >= state.history.size())
+        return {};
+    return state.history.at(state.historyIndex);
+}
+
+int MainWindow::tabShowing(const QUrl &url) const
+{
+    if (currentUrl().matches(url, QUrl::StripTrailingSlash))
+        return m_currentTab;
+    for (int i = 0; i < m_tabs.size(); ++i) {
+        if (i != m_currentTab && tabUrl(i).matches(url, QUrl::StripTrailingSlash))
+            return i;
+    }
+    return -1;
+}
+
+MainWindow::TabState MainWindow::currentTabState() const
+{
+    TabState state;
+    state.history = m_history;
+    state.historyIndex = m_historyIndex;
+    if (!isComputerView() && !isControlPanelView()) {
+        state.selection = selectedUrls();
+        state.scroll = m_fileView->scrollPosition();
+    }
+    return state;
+}
+
+void MainWindow::saveCurrentTab()
+{
+    if (m_currentTab >= 0 && m_currentTab < m_tabs.size())
+        m_tabs[m_currentTab] = currentTabState();
+}
+
+void MainWindow::restoreTab(const TabState &state)
+{
+    m_history = state.history;
+    m_historyIndex = state.historyIndex;
+    if (m_history.isEmpty()) {
+        m_history = {startLocation()};
+        m_historyIndex = 0;
+    }
+    m_historyIndex = qBound(0, m_historyIndex, int(m_history.size()) - 1);
+    updateNavButtons();
+
+    m_pendingScroll = state.scroll;
+    showLocation(currentUrl());
+    if (!state.selection.isEmpty())
+        selectOnArrival(state.selection);
+    // A folder still in the lister's cache is listed before this returns
+    if (!m_loading && m_pendingScroll >= 0) {
+        m_fileView->setScrollPosition(m_pendingScroll);
+        m_pendingScroll = -1;
+    }
+}
+
+void MainWindow::switchToTab(int index)
+{
+    if (index < 0 || index >= m_tabs.size())
+        return;
+    if (index == m_currentTab) {
+        m_tabStrip->setCurrentIndex(index);
+        return;
+    }
+    if (m_pathEdit)
+        endPathEdit();
+    saveCurrentTab();
+    m_currentTab = index;
+    m_tabStrip->setCurrentIndex(index);
+    restoreTab(m_tabs.at(index));
+}
+
+int MainWindow::insertTab(int at, const TabState &state, bool activate)
+{
+    at = qBound(0, at, int(m_tabs.size()));
+    m_tabs.insert(at, state);
+    if (at <= m_currentTab)
+        ++m_currentTab;
+
+    const QUrl url = state.history.value(state.historyIndex);
+    const QList<Crumb> crumbs = crumbsFor(url);
+    const QString label = crumbs.isEmpty() ? tr("Computer") : crumbs.last().label;
+    m_tabStrip->insertTab(at, locationIcon(url), label,
+                          url.isLocalFile() ? displayPath(url) : label);
+    m_tabStrip->setCurrentIndex(m_currentTab);
+    updateTabStripVisibility();
+    m_actReopenTab->setEnabled(!m_closedTabs.isEmpty());
+
+    if (activate)
+        switchToTab(at);
+    return at;
+}
+
+void MainWindow::openInNewTab(const QUrl &url, bool activate)
+{
+    if (!url.isValid())
+        return;
+    TabState state;
+    state.history = {locationForMode(url)};
+    state.historyIndex = 0;
+    insertTab(m_tabs.size(), state, activate);
+}
+
+void MainWindow::openInNewTabs(const QList<KFileItem> &items)
+{
+    // Only the things this application can browse, as for a new window
+    for (const KFileItem &item : items) {
+        if (item.isDir()) {
+            openInNewTab(item.url(), false);
+            continue;
+        }
+        const QUrl archive = Archives::urlFor(item);
+        if (archive.isValid())
+            openInNewTab(archive, false);
+    }
+}
+
+void MainWindow::newTab()
+{
+    TabState state;
+    state.history = {startLocation()};
+    state.historyIndex = 0;
+    insertTab(m_tabs.size(), state, true);
+}
+
+void MainWindow::closeTab(int index)
+{
+    if (index < 0 || index >= m_tabs.size())
+        return;
+    // The last tab takes the window with it, as in Windows 11
+    if (m_tabs.size() == 1) {
+        close();
+        return;
+    }
+
+    if (index == m_currentTab)
+        saveCurrentTab();
+    m_closedTabs.append(m_tabs.at(index));
+    while (m_closedTabs.size() > kMaxClosedTabs)
+        m_closedTabs.removeFirst();
+    m_actReopenTab->setEnabled(true);
+
+    const bool wasCurrent = index == m_currentTab;
+    m_tabs.removeAt(index);
+    m_tabStrip->removeTab(index);
+
+    if (wasCurrent) {
+        // The tab to the right takes its place, or the one to the left at the end
+        m_currentTab = qMin(index, int(m_tabs.size()) - 1);
+        m_tabStrip->setCurrentIndex(m_currentTab);
+        restoreTab(m_tabs.at(m_currentTab));
+    } else {
+        if (index < m_currentTab)
+            --m_currentTab;
+        m_tabStrip->setCurrentIndex(m_currentTab);
+    }
+    updateTabStripVisibility();
+}
+
+void MainWindow::closeOtherTabs(int index)
+{
+    if (index < 0 || index >= m_tabs.size())
+        return;
+    switchToTab(index);
+    for (int i = m_tabs.size() - 1; i >= 0; --i) {
+        if (i != m_currentTab)
+            closeTab(i);
+    }
+}
+
+void MainWindow::closeTabsToRight(int index)
+{
+    if (index < 0 || index >= m_tabs.size())
+        return;
+    if (m_currentTab > index)
+        switchToTab(index);
+    for (int i = m_tabs.size() - 1; i > index; --i)
+        closeTab(i);
+}
+
+void MainWindow::reopenClosedTab()
+{
+    if (m_closedTabs.isEmpty())
+        return;
+    const TabState state = m_closedTabs.takeLast();
+    insertTab(m_tabs.size(), state, true);
+    m_actReopenTab->setEnabled(!m_closedTabs.isEmpty());
+}
+
+void MainWindow::duplicateTab(int index)
+{
+    if (index < 0 || index >= m_tabs.size())
+        return;
+    const TabState state = index == m_currentTab ? currentTabState() : m_tabs.at(index);
+    insertTab(index + 1, state, true);
+}
+
+void MainWindow::moveTabToNewWindow(int index)
+{
+    if (index < 0 || index >= m_tabs.size() || m_tabs.size() < 2)
+        return;
+    const TabState state = index == m_currentTab ? currentTabState() : m_tabs.at(index);
+
+    // Taken out without going on the closed list, the tab living on elsewhere
+    const bool wasCurrent = index == m_currentTab;
+    m_tabs.removeAt(index);
+    m_tabStrip->removeTab(index);
+    if (wasCurrent) {
+        m_currentTab = qMin(index, int(m_tabs.size()) - 1);
+        m_tabStrip->setCurrentIndex(m_currentTab);
+        restoreTab(m_tabs.at(m_currentTab));
+    } else {
+        if (index < m_currentTab)
+            --m_currentTab;
+        m_tabStrip->setCurrentIndex(m_currentTab);
+    }
+    updateTabStripVisibility();
+
+    auto *window = new MainWindow(state.history.value(state.historyIndex, startLocation()));
+    window->m_history = state.history;
+    window->m_historyIndex = qBound(0, state.historyIndex, int(state.history.size()) - 1);
+    window->updateNavButtons();
+    if (!state.selection.isEmpty())
+        window->selectOnArrival(state.selection);
+    window->m_pendingScroll = state.scroll;
+    window->show();
+}
+
+void MainWindow::cycleTab(int step)
+{
+    const int count = m_tabs.size();
+    if (count < 2)
+        return;
+    switchToTab(((m_currentTab + step) % count + count) % count);
+}
+
+void MainWindow::showTabContextMenu(int index, const QPoint &globalPos)
+{
+    QMenu menu(this);
+    menu.addAction(m_actNewTab);
+    if (index >= 0) {
+        menu.addSeparator();
+        menu.addAction(tr("Duplicate tab"), this, [this, index] { duplicateTab(index); });
+        QAction *move = menu.addAction(tr("Move tab to new window"), this,
+                                       [this, index] { moveTabToNewWindow(index); });
+        move->setEnabled(m_tabs.size() > 1);
+        menu.addSeparator();
+        // The key shown but not bound, Ctrl+W being the window's own command
+        menu.addAction(tr("Close tab") + QLatin1Char('\t')
+                           + QKeySequence(Qt::CTRL | Qt::Key_W).toString(QKeySequence::NativeText),
+                       this, [this, index] { closeTab(index); });
+        QAction *others = menu.addAction(tr("Close other tabs"), this,
+                                         [this, index] { closeOtherTabs(index); });
+        others->setEnabled(m_tabs.size() > 1);
+        QAction *right = menu.addAction(tr("Close tabs to the right"), this,
+                                        [this, index] { closeTabsToRight(index); });
+        right->setEnabled(index < m_tabs.size() - 1);
+    }
+    menu.addSeparator();
+    menu.addAction(m_actReopenTab);
+    menu.exec(globalPos);
+}
+
+void MainWindow::updateTabLabel(int index)
+{
+    if (!m_tabStrip || index < 0 || index >= m_tabStrip->count())
+        return;
+    const QUrl url = tabUrl(index);
+    const QList<Crumb> crumbs = crumbsFor(url);
+    const QString label = crumbs.isEmpty() ? tr("Computer") : crumbs.last().label;
+    m_tabStrip->setTab(index, locationIcon(url), label,
+                       url.isLocalFile() ? displayPath(url) : label);
+}
+
+void MainWindow::updateTabStripVisibility()
+{
+    if (!m_tabStrip)
+        return;
+    const bool shown = Settings::alwaysShowTabs() || m_tabs.size() > 1;
+    if (m_tabStrip->isVisibleTo(m_navBar) != shown) {
+        m_tabStrip->setVisible(shown);
+        // The glass grows or shrinks with it, which the inset call follows
+        m_navBar->updateGeometry();
+    }
+    QTimer::singleShot(0, this, &MainWindow::layoutTabJoin);
+}
+
+void MainWindow::layoutTabJoin()
+{
+    if (!m_tabJoin)
+        return;
+    const QRect tab = m_tabStrip->currentTabRect();
+    // The frame line runs between the glass and the content, and with the
+    // classic theme there is none to cross
+    const int gap = contentsMargins().top() - m_navBar->height();
+    if (!m_tabStrip->isVisible() || !tab.isValid() || gap <= 0 || gap > 4) {
+        m_tabJoin->hide();
+        return;
+    }
+    const QPoint origin = m_tabStrip->mapTo(this, tab.topLeft());
+    m_tabJoin->setGeometry(origin.x(), m_navBar->height(), tab.width(), gap);
+    m_tabJoin->raise();
+    m_tabJoin->show();
+    m_tabJoin->update();
+}
+
+void MainWindow::resizeEvent(QResizeEvent *event)
+{
+    QMainWindow::resizeEvent(event);
+    QTimer::singleShot(0, this, &MainWindow::layoutTabJoin);
+}
+
+void MainWindow::changeEvent(QEvent *event)
+{
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::WindowStateChange)
+        QTimer::singleShot(0, this, &MainWindow::layoutTabJoin);
+}
+
 void MainWindow::showMountDialog()
 {
     MountDialog dialog(m_places->placesModel(), this);
@@ -2641,6 +3115,8 @@ void MainWindow::applyOptions()
     refreshBranding();
     updateActionStates();
     updateNotification();
+    updateTabStripVisibility();
+    m_places->refresh();
 
     // A window left somewhere the new mode does not allow moves to where it
     // may be, and the strip says why
@@ -2836,6 +3312,7 @@ void MainWindow::updateActionStates()
     });
 
     m_actOpen->setEnabled(any);
+    m_actOpenNewTab->setEnabled(anyBrowsable && !trash);
     m_actOpenNewWindow->setEnabled(anyBrowsable && !trash);
     m_actOpenWith->setEnabled(any && !trash);
     m_actCut->setEnabled(any && !trash);
@@ -2946,6 +3423,9 @@ void MainWindow::openItems(const QList<KFileItem> &items)
         }
 
         FileOps::openItem(item, this);
+        const QUrl folder = currentUrl();
+        if (folder.isLocalFile())
+            FrequentFolders::instance()->noteUse(folder);
     }
 }
 
@@ -3087,6 +3567,8 @@ void MainWindow::buildItemContextMenu(QMenu &menu,
                                       const QList<KFileItem> &selection)
 {
     menu.addAction(m_actOpen);
+    if (m_actOpenNewTab->isEnabled() && !isTrashView())
+        menu.addAction(m_actOpenNewTab);
     if (m_actOpenNewWindow->isEnabled() && !isTrashView())
         menu.addAction(m_actOpenNewWindow);
 
@@ -3197,6 +3679,8 @@ void MainWindow::showComputerContextMenu(const QUrl &url, const QPoint &globalPo
     const bool mounted = url.isValid();
     if (mounted) {
         menu.addAction(tr("Open"), this, [this, url] { navigateTo(url); });
+        menu.addAction(tr("Open in new tab"), this,
+                       [this, url] { openInNewTab(url, false); });
         menu.addAction(tr("Open in new window"), this,
                        [this, url] { openNewWindow(url); });
         menu.addSeparator();

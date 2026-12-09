@@ -1,5 +1,7 @@
 #include "NavigationPane.h"
 #include "Branding.h"
+#include "FrequentFolders.h"
+#include "Settings.h"
 #include "DriveLabel.h"
 #include "aero/icons.h"
 #include "Locations.h"
@@ -8,6 +10,7 @@
 
 #include <KDirWatch>
 #include <KFilePlacesModel>
+#include <KIO/Global>
 
 #include <QDir>
 #include <QDragEnterEvent>
@@ -22,12 +25,17 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QLinearGradient>
+#include <QStyledItemDelegate>
+#include <QToolTip>
 #include <QSet>
 #include <QStandardPaths>
 #include <QTreeWidget>
 #include <QVariantAnimation>
 #include <QVBoxLayout>
 #include <QtConcurrent>
+
+#include <algorithm>
 
 namespace {
 
@@ -90,6 +98,92 @@ constexpr int kPlaceholderRole = Qt::UserRole + 1;
 constexpr int kPlaceRowRole = Qt::UserRole + 2;
 
 constexpr int kGroupSpacing = 10;
+
+// A folder used often rather than pinned, and a pinned favourite
+constexpr int kFrequentRole = Qt::UserRole + 3;
+constexpr int kPinnedRole = Qt::UserRole + 4;
+
+// Windows 10 and 11 list up to ten folders used often
+constexpr int kMaxFrequent = 10;
+
+constexpr int kPinSize = 14;
+constexpr int kPinMargin = 4;
+
+QRect pinRectFor(const QRect &row)
+{
+    return QRect(row.right() - kPinMargin - kPinSize + 1,
+                 row.top() + (row.height() - kPinSize) / 2, kPinSize, kPinSize);
+}
+
+// Windows 7's jump list pin: upright on a pinned row and tilted on a row it
+// would pin, on a pale blue square while the pointer is on it
+void paintPin(QPainter *painter, const QRect &rect, bool pinned, bool hot, qreal opacity)
+{
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setOpacity(opacity);
+
+    if (hot) {
+        const QRectF box = QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5);
+        QLinearGradient fill(box.topLeft(), box.bottomLeft());
+        fill.setColorAt(0.0, QColor(0xEB, 0xF4, 0xFD));
+        fill.setColorAt(1.0, QColor(0xDB, 0xEA, 0xFC));
+        painter->setPen(QPen(QColor(0x7D, 0xA2, 0xCE), 1));
+        painter->setBrush(fill);
+        painter->drawRoundedRect(box, 2, 2);
+    }
+
+    painter->translate(QRectF(rect).center());
+    if (!pinned)
+        painter->rotate(45);
+
+    const QColor outline(0x4C, 0x4C, 0x4C);
+    QLinearGradient metal(QPointF(-3, 0), QPointF(3, 0));
+    metal.setColorAt(0.0, QColor(0xF6, 0xF6, 0xF6));
+    metal.setColorAt(1.0, QColor(0xA4, 0xA4, 0xA4));
+    painter->setPen(QPen(outline, 1));
+    painter->setBrush(metal);
+    painter->drawRoundedRect(QRectF(-2.5, -5.5, 5, 2.5), 1, 1);
+    painter->drawRect(QRectF(-1.5, -3, 3, 3.5));
+    painter->drawRoundedRect(QRectF(-4, 0.5, 8, 1.8), 0.8, 0.8);
+    painter->setPen(QPen(outline, 1.2, Qt::SolidLine, Qt::RoundCap));
+    painter->drawLine(QPointF(0, 2.6), QPointF(0, 5.6));
+    painter->restore();
+}
+
+// The rows as the style draws them, with the pin over the right end: always on
+// a pinned favourite, and on a folder used often only while it is hovered
+class FavoritesDelegate : public QStyledItemDelegate {
+public:
+    FavoritesDelegate(const QPersistentModelIndex *hot, QObject *parent)
+        : QStyledItemDelegate(parent)
+        , m_hot(hot)
+    {
+    }
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option,
+               const QModelIndex &index) const override
+    {
+        QStyledItemDelegate::paint(painter, option, index);
+
+        const bool pinned = index.data(kPinnedRole).toBool();
+        const bool frequent = index.data(kFrequentRole).toBool();
+        const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
+        if (!pinned && !(frequent && hovered))
+            return;
+
+        const bool hot = m_hot->isValid() && *m_hot == index;
+        qreal opacity = 0.75;
+        if (hot)
+            opacity = 1.0;
+        else if (pinned)
+            opacity = hovered ? 0.85 : 0.55;
+        paintPin(painter, pinRectFor(option.rect), pinned, hot, opacity);
+    }
+
+private:
+    const QPersistentModelIndex *m_hot;
+};
 
 // A spacer row rather than extra height on the headings, since padding a
 // heading moves its text but not its expander triangle
@@ -196,6 +290,11 @@ NavigationPane::NavigationPane(QWidget *parent)
     m_tree->setExpandsOnDoubleClick(false);
     Aero::setPointSize(m_tree, 9);
 
+    // Hover tells the delegate which row to show a pin on
+    m_tree->setItemDelegate(new FavoritesDelegate(&m_hotPin, m_tree));
+    m_tree->setMouseTracking(true);
+    m_tree->viewport()->setAttribute(Qt::WA_Hover, true);
+
     // Without the proxy the focus keys land on this container, which cannot
     // take the keyboard, and appear to skip the pane entirely
     setFocusProxy(m_tree);
@@ -283,6 +382,10 @@ NavigationPane::NavigationPane(QWidget *parent)
     connect(m_places, &QAbstractItemModel::rowsRemoved, this, &NavigationPane::rebuild);
     connect(m_places, &QAbstractItemModel::dataChanged, this, &NavigationPane::rebuild);
 
+    // The signature check leaves the tree alone unless the list really moved
+    connect(FrequentFolders::instance(), &FrequentFolders::changed,
+            this, &NavigationPane::rebuild);
+
     root->addWidget(m_tree);
     rebuild();
 }
@@ -313,6 +416,16 @@ QStringList NavigationPane::placesSignature() const
                               QString::number(int(m_places->groupType(index))),
                               QString::number(m_places->isHidden(index)),
                               QString::number(m_places->setupNeeded(index)));
+    }
+
+    const bool frequent = Settings::showFrequentFolders();
+    signature << QStringLiteral("frequent|%1").arg(frequent);
+    if (frequent) {
+        // A few beyond what shows, any of them able to move up when a pinned
+        // folder is unpinned
+        const QList<QUrl> folders = FrequentFolders::instance()->top(kMaxFrequent + 16, {});
+        for (const QUrl &url : folders)
+            signature << url.toString();
     }
     return signature;
 }
@@ -372,7 +485,70 @@ void NavigationPane::addEntry(QTreeWidgetItem *group, const QModelIndex &placeIn
     item->setIcon(0, m_places->icon(placeIndex));
     item->setData(0, Qt::UserRole, url);
     item->setData(0, kPlaceRowRole, placeIndex.row());
+    if (group == m_favorites
+        && m_places->groupType(placeIndex) == KFilePlacesModel::PlacesType) {
+        item->setData(0, kPinnedRole, true);
+    }
     addPlaceholderIfExpandable(item, url);
+}
+
+void NavigationPane::addFrequentEntry(QTreeWidgetItem *group, const QUrl &url)
+{
+    auto *item = new QTreeWidgetItem(group);
+    item->setText(0, Branding::displayName(url, url.fileName()));
+    item->setIcon(0, QIcon::fromTheme(KIO::iconNameForUrl(url), Aero::themeIcon({"folder"})));
+    item->setToolTip(0, url.toLocalFile());
+    item->setData(0, Qt::UserRole, url);
+    item->setData(0, kPlaceRowRole, -1);
+    item->setData(0, kFrequentRole, true);
+    addPlaceholderIfExpandable(item, url);
+}
+
+void NavigationPane::pinFolder(const QUrl &url)
+{
+    if (!url.isLocalFile() || !QFileInfo(url.toLocalFile()).isDir())
+        return;
+
+    // Already a place, which only needs showing again if it was hidden
+    for (int row = 0; row < m_places->rowCount(); ++row) {
+        const QModelIndex index = m_places->index(row, 0);
+        if (m_places->url(index).matches(url, QUrl::StripTrailingSlash)) {
+            if (m_places->isHidden(index))
+                m_places->setPlaceHidden(index, false);
+            return;
+        }
+    }
+
+    QString name = Branding::displayName(url, url.fileName());
+    if (name.isEmpty())
+        name = url.toLocalFile();
+    m_places->addPlace(name, url, KIO::iconNameForUrl(url), QString());
+}
+
+void NavigationPane::togglePin(QTreeWidgetItem *item)
+{
+    if (!item)
+        return;
+    // Either call rebuilds the tree, so the item is not touched afterwards
+    if (item->data(0, kPinnedRole).toBool()) {
+        const int row = item->data(0, kPlaceRowRole).toInt();
+        if (row >= 0 && row < m_places->rowCount())
+            m_places->removePlace(m_places->index(row, 0));
+        return;
+    }
+    if (item->data(0, kFrequentRole).toBool())
+        pinFolder(urlForItem(item));
+}
+
+bool NavigationPane::hasPin(QTreeWidgetItem *item) const
+{
+    return item && (item->data(0, kPinnedRole).toBool()
+                    || item->data(0, kFrequentRole).toBool());
+}
+
+QRect NavigationPane::pinRect(QTreeWidgetItem *item) const
+{
+    return pinRectFor(m_tree->visualItemRect(item));
 }
 
 void NavigationPane::addFolderEntry(QTreeWidgetItem *group, const QUrl &url,
@@ -473,9 +649,11 @@ void NavigationPane::rebuild()
     m_watched.clear();
 
     m_tree->clear();
+    m_hotPin = QPersistentModelIndex();
 
     QTreeWidgetItem *favorites =
         addGroup(tr("Favorites"), {"favorites", "bookmarks", "starred"});
+    m_favorites = favorites;
     QTreeWidgetItem *libraries =
         addGroup(tr("Libraries"), {"folder-library", "folder-documents", "folder"});
     QTreeWidgetItem *computer =
@@ -585,13 +763,31 @@ void NavigationPane::rebuild()
             addFolderEntry(libraries, QUrl::fromLocalFile(dir), library.name, library.icon);
     }
 
+    // After the pinned ones, leaving out anything the pane already lists
+    if (Settings::showFrequentFolders()) {
+        QSet<QString> listed;
+        for (QTreeWidgetItem *group : {favorites, libraries, computer}) {
+            for (int i = 0; i < group->childCount(); ++i) {
+                const QUrl url = urlForItem(group->child(i));
+                if (url.isLocalFile())
+                    listed.insert(QDir::cleanPath(url.toLocalFile()));
+            }
+        }
+        const QList<QUrl> frequent = FrequentFolders::instance()->top(kMaxFrequent, listed);
+        for (const QUrl &url : frequent)
+            addFrequentEntry(favorites, url);
+    }
+
     // Win7 opens with the groups expanded, and an empty heading would sit there
     // with an expander revealing nothing
     for (QTreeWidgetItem *group : {favorites, libraries, computer, network}) {
-        if (group->childCount() > 0)
+        if (group->childCount() > 0) {
             group->setExpanded(true);
-        else if (!group->data(0, Qt::UserRole).toUrl().isValid())
+        } else if (!group->data(0, Qt::UserRole).toUrl().isValid()) {
+            if (group == m_favorites)
+                m_favorites = nullptr;
             delete group;   // a heading with neither children nor a destination
+        }
     }
 
     // Each expand starts a scan whose children reopen in turn as results land
@@ -688,6 +884,27 @@ void NavigationPane::showContextMenu(const QPoint &pos)
 
     if (url.isValid()) {
         menu.addAction(tr("Open"), this, [this, url] { Q_EMIT urlActivated(url); });
+        menu.addAction(tr("Open in new tab"), this, [this, url] { Q_EMIT newTabRequested(url); });
+        menu.addAction(tr("Open in new window"), this,
+                       [this, url] { Q_EMIT newWindowRequested(url); });
+        menu.addSeparator();
+    }
+
+    // Win7's heading menu, with Windows 10's choices for the folders used often
+    if (item == m_favorites) {
+        QAction *add = menu.addAction(tr("Add current location to Favorites"), this,
+                                      [this] { pinFolder(m_currentUrl); });
+        add->setEnabled(m_currentUrl.isLocalFile());
+        menu.addSeparator();
+        QAction *frequent = menu.addAction(tr("Show frequently used folders"));
+        frequent->setCheckable(true);
+        frequent->setChecked(Settings::showFrequentFolders());
+        connect(frequent, &QAction::toggled, this, [](bool on) {
+            Settings::setShowFrequentFolders(on);
+            FrequentFolders::instance()->refreshViews();
+        });
+        menu.addAction(tr("Clear frequently used folders"), this,
+                       [] { FrequentFolders::instance()->clear(); });
         menu.addSeparator();
     }
 
@@ -727,7 +944,8 @@ void NavigationPane::showContextMenu(const QPoint &pos)
         if (!device) {
             // Devices come from the system, so removing one could only mean
             // hiding it, which is the entry below
-            menu.addAction(tr("Remove"), this,
+            const bool pinned = item->data(0, kPinnedRole).toBool();
+            menu.addAction(pinned ? tr("Unpin from Favorites") : tr("Remove"), this,
                            [this, placeIndex] { m_places->removePlace(placeIndex); });
         }
         menu.addAction(tr("Hide"), this, [this, placeIndex] {
@@ -745,10 +963,11 @@ void NavigationPane::showContextMenu(const QPoint &pos)
                 [this, placeRow] { m_places->movePlace(placeRow, placeRow + 2); });
         menu.addSeparator();
     } else if (url.isLocalFile()) {
-        menu.addAction(tr("Add to Favorites"), this, [this, url, item] {
-            m_places->addPlace(item->text(0), url,
-                               QStringLiteral("folder"), QString());
-        });
+        menu.addAction(tr("Pin to Favorites"), this, [this, url] { pinFolder(url); });
+        if (item->data(0, kFrequentRole).toBool()) {
+            menu.addAction(tr("Remove from Favorites"), this,
+                           [url] { FrequentFolders::instance()->remove(url); });
+        }
         menu.addSeparator();
     }
 
@@ -781,15 +1000,77 @@ bool NavigationPane::eventFilter(QObject *watched, QEvent *event)
         return url;
     };
 
+    // Pinning only links to the folder, and an action the source can take as a
+    // move would be wrong whatever the source then made of it
+    const auto pinAction = [](const QDropEvent *drop) {
+        return drop->possibleActions().testFlag(Qt::LinkAction) ? Qt::LinkAction
+                                                                : Qt::CopyAction;
+    };
+
+    // Folders dropped on the Favorites heading are pinned, as in Win7
+    const auto pinnableDrop = [this](const QMimeData *mime, const QPoint &pos) {
+        if (!m_favorites || m_tree->itemAt(pos) != m_favorites || !mime->hasUrls())
+            return false;
+        const QList<QUrl> urls = mime->urls();
+        return std::any_of(urls.cbegin(), urls.cend(), [](const QUrl &url) {
+            return url.isLocalFile() && QFileInfo(url.toLocalFile()).isDir();
+        });
+    };
+
     switch (event->type()) {
-    case QEvent::MouseButtonPress: {
+    case QEvent::MouseButtonPress:
+    case QEvent::MouseButtonDblClick: {
         auto *mouse = static_cast<QMouseEvent *>(event);
-        if (mouse->button() != Qt::MiddleButton)
+        const QPoint pos = mouse->position().toPoint();
+        QTreeWidgetItem *item = m_tree->itemAt(pos);
+        if (mouse->button() == Qt::LeftButton && hasPin(item) && pinRect(item).contains(pos)) {
+            m_pinPressed = true;
+            togglePin(item);
+            return true;
+        }
+        if (mouse->button() != Qt::MiddleButton || event->type() != QEvent::MouseButtonPress)
             break;
-        const QUrl url = urlForItem(m_tree->itemAt(mouse->position().toPoint()));
-        if (url.isValid() && !Locations::isComputer(url))
-            Q_EMIT newWindowRequested(url);
+        const QUrl url = urlForItem(item);
+        if (url.isValid())
+            Q_EMIT newTabRequested(url);
         return true;
+    }
+    case QEvent::MouseButtonRelease:
+        if (m_pinPressed) {
+            m_pinPressed = false;
+            return true;
+        }
+        break;
+    case QEvent::MouseMove: {
+        auto *mouse = static_cast<QMouseEvent *>(event);
+        const QPoint pos = mouse->position().toPoint();
+        QTreeWidgetItem *item = m_tree->itemAt(pos);
+        QPersistentModelIndex hot;
+        if (hasPin(item) && pinRect(item).contains(pos))
+            hot = QPersistentModelIndex(m_tree->indexFromItem(item));
+        if (hot != m_hotPin) {
+            m_hotPin = hot;
+            m_tree->viewport()->update();
+        }
+        break;
+    }
+    case QEvent::Leave:
+        if (m_hotPin.isValid()) {
+            m_hotPin = QPersistentModelIndex();
+            m_tree->viewport()->update();
+        }
+        break;
+    case QEvent::ToolTip: {
+        auto *help = static_cast<QHelpEvent *>(event);
+        QTreeWidgetItem *item = m_tree->itemAt(help->pos());
+        if (hasPin(item) && pinRect(item).contains(help->pos())) {
+            QToolTip::showText(help->globalPos(), item->data(0, kPinnedRole).toBool()
+                                                      ? tr("Unpin from Favorites")
+                                                      : tr("Pin to Favorites"),
+                               m_tree->viewport());
+            return true;
+        }
+        break;
     }
     case QEvent::DragEnter: {
         auto *drag = static_cast<QDragEnterEvent *>(event);
@@ -802,6 +1083,12 @@ bool NavigationPane::eventFilter(QObject *watched, QEvent *event)
     case QEvent::DragMove: {
         auto *drag = static_cast<QDragMoveEvent *>(event);
         const QPoint pos = drag->position().toPoint();
+        if (pinnableDrop(drag->mimeData(), pos)) {
+            drag->setDropAction(pinAction(drag));
+            drag->accept();
+            m_tree->setCurrentItem(m_favorites);
+            return true;
+        }
         const QUrl target = targetAt(pos);
         if (drag->mimeData()->hasUrls() && target.isValid()) {
             drag->acceptProposedAction();
@@ -813,6 +1100,14 @@ bool NavigationPane::eventFilter(QObject *watched, QEvent *event)
     }
     case QEvent::Drop: {
         auto *drop = static_cast<QDropEvent *>(event);
+        if (pinnableDrop(drop->mimeData(), drop->position().toPoint())) {
+            const QList<QUrl> urls = drop->mimeData()->urls();
+            drop->setDropAction(pinAction(drop));
+            drop->accept();
+            for (const QUrl &url : urls)
+                pinFolder(url);
+            return true;
+        }
         const QUrl target = targetAt(drop->position().toPoint());
         if (target.isValid()) {
             Q_EMIT dropped(drop, target);

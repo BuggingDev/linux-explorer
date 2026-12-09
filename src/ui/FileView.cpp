@@ -1,4 +1,6 @@
 #include "FileView.h"
+
+#include <QScrollBar>
 #include "DirectoryModel.h"
 #include "GroupingProxy.h"
 #include "aero/text.h"
@@ -1065,6 +1067,16 @@ void FileView::setCheckBoxesVisible(bool visible)
     applyMode();   // the delegates are configured from there, per mode
     m_details->viewport()->update();
     m_icons->viewport()->update();
+}
+
+int FileView::scrollPosition() const
+{
+    return currentView()->verticalScrollBar()->value();
+}
+
+void FileView::setScrollPosition(int position)
+{
+    currentView()->verticalScrollBar()->setValue(position);
 }
 
 bool FileView::eventFilter(QObject *watched, QEvent *event)

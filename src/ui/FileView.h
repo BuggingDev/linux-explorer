@@ -37,6 +37,10 @@ public:
 
     QAbstractItemView *currentView() const;
 
+    // How far down the list is scrolled, which each tab keeps for itself
+    int scrollPosition() const;
+    void setScrollPosition(int position);
+
     // Focusing this container directly would do nothing, it having no policy
     void focusView();
 

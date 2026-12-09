@@ -65,6 +65,21 @@ void setAlwaysShowMenus(bool show);
 bool browseInNewWindow();
 void setBrowseInNewWindow(bool separate);
 
+// Folder Options, View, always show the tab bar; with it off the bar comes up
+// only once a second tab is opened, a single folder looking as it did on Win7
+bool alwaysShowTabs();
+void setAlwaysShowTabs(bool show);
+
+// Folder Options, View, folders other programs ask for open as a new tab of the
+// window used last, as Windows 11 can be set to, instead of in a window of their own
+bool externalFoldersInTabs();
+void setExternalFoldersInTabs(bool tabs);
+
+// Folder Options, General, the folders used most listed in Favorites after the
+// pinned ones, as Windows 10 and 11 list them under Quick access
+bool showFrequentFolders();
+void setShowFrequentFolders(bool show);
+
 // Folder Options, General, single click to open an item, applied by the file
 // view directly so the desktop's own setting cannot override it
 bool singleClickToOpen();

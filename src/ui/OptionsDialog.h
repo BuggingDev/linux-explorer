@@ -74,6 +74,7 @@ private:
     QRadioButton *m_modeBoth = nullptr;
     QRadioButton *m_modeExplorer = nullptr;
     QRadioButton *m_modeControlPanel = nullptr;
+    QCheckBox *m_showFrequent = nullptr;
 
     // View
     QTreeWidget *m_advanced = nullptr;
@@ -83,6 +84,8 @@ private:
     QTreeWidgetItem *m_checkBoxes = nullptr;
     QTreeWidgetItem *m_alwaysShowMenus = nullptr;
     QTreeWidgetItem *m_notifyUnmounted = nullptr;
+    QTreeWidgetItem *m_alwaysShowTabs = nullptr;
+    QTreeWidgetItem *m_externalTabs = nullptr;
     QTreeWidgetItem *m_friendlyMode = nullptr;
     QTreeWidgetItem *m_windowsNames = nullptr;
 

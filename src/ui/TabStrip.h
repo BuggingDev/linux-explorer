@@ -1,0 +1,139 @@
+#pragma once
+
+#include <QIcon>
+#include <QList>
+#include <QString>
+#include <QTimer>
+#include <QWidget>
+
+class QDropEvent;
+
+// The row of folder tabs on the window's glass, under the address bar where
+// Internet Explorer 8 and Windows 7's own tab add-ons put theirs, with the
+// selected tab joining the command bar below it
+//
+// Painted here rather than by QTabBar, whose tabs come from the style and whose
+// dragged tab is a snapshot the style draws, out of reach of anything set on
+// the bar itself
+class TabStrip : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit TabStrip(QWidget *parent = nullptr);
+
+    static constexpr int kHeight = 25;
+
+    int count() const;
+    int currentIndex() const;
+
+    // Moves the highlight without reporting it, the window being the one that
+    // asked for it
+    void setCurrentIndex(int index);
+
+    void insertTab(int index, const QIcon &icon, const QString &text,
+                   const QString &toolTip);
+    void removeTab(int index);
+    void setTab(int index, const QIcon &icon, const QString &text,
+                const QString &toolTip);
+
+    // The selected tab in this widget's coordinates, wherever a drag has it,
+    // for the piece the window lays over its frame to join it to the command bar
+    QRect currentTabRect() const;
+
+    // What that piece has to continue
+    static QColor selectedFill();
+    static QColor selectedBorder();
+
+    QSize sizeHint() const override;
+    QSize minimumSizeHint() const override;
+
+Q_SIGNALS:
+    // The user picked a tab, by clicking it or resting a drag on it
+    void tabClicked(int index);
+    void closeRequested(int index);
+    void newTabRequested();
+    void tabMoved(int from, int to);
+
+    // The index is -1 for the empty part of the strip
+    void contextMenuRequested(int index, const QPoint &globalPos);
+
+    // The event is still live, and has to be used before returning
+    void tabDropped(QDropEvent *event, int index);
+
+    // A tab dragged off the strip, to become a window of its own
+    void tearOffRequested(int index, const QPoint &globalPos);
+
+    // The selected tab's rectangle changed, by a resize, a scroll or a drag
+    void currentTabMoved();
+
+protected:
+    bool event(QEvent *event) override;
+    void paintEvent(QPaintEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
+    void leaveEvent(QEvent *event) override;
+    void wheelEvent(QWheelEvent *event) override;
+    void contextMenuEvent(QContextMenuEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dragMoveEvent(QDragMoveEvent *event) override;
+    void dragLeaveEvent(QDragLeaveEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
+
+private:
+    struct Tab {
+        QIcon icon;
+        QString text;
+        QString toolTip;
+    };
+
+    // The room the tabs share, with the new tab button kept out of it
+    int available() const;
+    int tabWidth() const;
+    bool overflowing() const;
+    void clampScroll();
+    void ensureVisible(int index);
+
+    // Where the tab sits in the row, before a drag moves the selected one
+    QRect slotRect(int index) const;
+    QRect tabRect(int index) const;
+    QRect closeRect(int index) const;
+    QRect newTabRect() const;
+    bool closeShown(int index) const;
+
+    // The tab under the point, -1 for none
+    int tabAt(const QPoint &pos) const;
+
+    void paintTab(QPainter &painter, int index, const QRect &rect) const;
+    void paintClose(QPainter &painter, const QRect &rect, bool selected,
+                    bool hot, bool pressed) const;
+    void paintNewTab(QPainter &painter) const;
+
+    void updateHover(const QPoint &pos);
+    void endDrag();
+
+    QList<Tab> m_tabs;
+    int m_current = -1;
+
+    // Scrolled in pixels once the tabs no longer fit at their smallest
+    int m_scroll = 0;
+
+    int m_hover = -1;
+    bool m_hoverClose = false;
+    bool m_hoverNew = false;
+    int m_pressedClose = -1;
+    bool m_pressedNew = false;
+
+    // A left press on a tab, which turns into a drag once the pointer moves
+    int m_pressIndex = -1;
+    QPoint m_pressPos;
+    bool m_dragging = false;
+    int m_dragX = 0;
+    int m_dragOffset = 0;
+
+    // Resting a file drag on a tab switches to it, as Windows does
+    QTimer m_dropSwitch;
+    int m_dropIndex = -1;
+};

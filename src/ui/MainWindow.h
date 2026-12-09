@@ -24,6 +24,7 @@ class KNewFileMenu;
 class KMessageWidget;
 class NavigationPane;
 class PreviewPane;
+class TabStrip;
 class QAction;
 class QActionGroup;
 class QDropEvent;
@@ -74,6 +75,16 @@ public:
     // A reveal request usually arrives while the folder is still being read
     void selectOnArrival(const QList<QUrl> &urls);
 
+    // The tab showing the folder, the selected one first, or -1 for none
+    int tabShowing(const QUrl &url) const;
+
+    // Brings the tab forward, putting away the state of the one it replaces
+    void switchToTab(int index);
+
+    // A folder in a new tab, left behind the current one unless activated, as
+    // Windows opens a middle clicked folder
+    void openInNewTab(const QUrl &url, bool activate);
+
     // Separates the browser windows from every dialog, so a decoration theme's
     // exception can name one without catching the other
     void setVisible(bool visible) override;
@@ -83,6 +94,10 @@ protected:
     // the pointer is
     bool eventFilter(QObject *watched, QEvent *event) override;
     void closeEvent(QCloseEvent *event) override;
+
+    // Both move the frame line the selected tab has to be joined across
+    void resizeEvent(QResizeEvent *event) override;
+    void changeEvent(QEvent *event) override;
 
 private:
     void buildActions();
@@ -195,6 +210,9 @@ private:
 
     // Folders and archives only, which is what Win7 offers the command on
     void openInNewWindow(const QList<KFileItem> &items);
+
+    // The same, each in a tab behind the current one
+    void openInNewTabs(const QList<KFileItem> &items);
     // The flag decides which of the two menus below is shown
     void showContextMenu(const QPoint &globalPos, bool onItem);
     void showComputerContextMenu(const QUrl &url, const QPoint &globalPos);
@@ -293,6 +311,61 @@ private:
     // commands stand down while it shows
     bool isControlPanelView() const;
 
+    // What a tab keeps while another one is on show: its own history, which
+    // Back and Forward walk, and where it was in its folder
+    struct TabState {
+        QList<QUrl> history;
+        int historyIndex = -1;
+        QList<QUrl> selection;
+        int scroll = -1;
+    };
+
+    // The selected tab's live state is the window's own history and view, its
+    // entry here only filled in as it is left
+    void saveCurrentTab();
+    TabState currentTabState() const;
+    QUrl tabUrl(int index) const;
+    int insertTab(int at, const TabState &state, bool activate);
+
+    // Into the window, the way the tab was when it was put away
+    void restoreTab(const TabState &state);
+
+    void newTab();
+    void closeTab(int index);
+    void closeOtherTabs(int index);
+    void closeTabsToRight(int index);
+    void reopenClosedTab();
+    void duplicateTab(int index);
+    void moveTabToNewWindow(int index);
+    void cycleTab(int step);
+    void showTabContextMenu(int index, const QPoint &globalPos);
+    void updateTabLabel(int index);
+    void updateTabStripVisibility();
+
+    // Lays the piece that carries the selected tab across the frame line
+    // between the glass and the command bar
+    void layoutTabJoin();
+
+    // The location a new tab or window starts on, Computer as Win+E opens it
+    static QUrl startLocation();
+
+    QList<TabState> m_tabs;
+    int m_currentTab = 0;
+
+    // Most recently closed last, for Ctrl+Shift+T
+    QList<TabState> m_closedTabs;
+
+    TabStrip *m_tabStrip = nullptr;
+    QWidget  *m_tabJoin = nullptr;
+
+    // Put back once the folder of a tab being brought forward has been read
+    int m_pendingScroll = -1;
+
+    // A folder counts as used once the window has stayed on it a moment, so
+    // passing through on the way somewhere else does not
+    QTimer *m_dwellTimer = nullptr;
+    QUrl    m_dwellUrl;
+
     DirectoryModel *m_model = nullptr;
     ComputerModel  *m_computerModel = nullptr;
     ComputerView   *m_computerView = nullptr;
@@ -380,6 +453,7 @@ private:
     // Created once and shared by every menu and the command bar, so they cannot
     // disagree about a command's name or enabled state
     QAction *m_actOpen = nullptr;
+    QAction *m_actOpenNewTab = nullptr;
     QAction *m_actOpenNewWindow = nullptr;
     QAction *m_actOpenWith = nullptr;
     QAction *m_actCut = nullptr;
@@ -402,6 +476,9 @@ private:
     QAction *m_actShowHidden = nullptr;
     QAction *m_actHideExtensions = nullptr;
     QAction *m_actNewWindow = nullptr;
+    QAction *m_actNewTab = nullptr;
+    QAction *m_actCloseTab = nullptr;
+    QAction *m_actReopenTab = nullptr;
     QAction *m_actClose = nullptr;
     QAction *m_actUp = nullptr;
     QAction *m_actConnectDrives = nullptr;

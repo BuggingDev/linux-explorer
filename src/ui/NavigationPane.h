@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QHash>
+#include <QPersistentModelIndex>
 #include <QSet>
 #include <QStringList>
 #include <QUrl>
@@ -15,6 +16,11 @@ class QTreeWidgetItem;
 
 // The left hand pane, grouped as Win7 groups it into favorites, libraries,
 // computer and network
+//
+// Favorites holds the pinned folders, which are the desktop's places and so
+// show in file dialogs too, followed by the folders used most, which come and
+// go on their own as in Windows 10 and 11's Quick access. A pin on the right of
+// a row, Windows 7's jump list pin, pins or unpins it
 //
 // The entries come from the places model, whose own grouping supplies the
 // headings, and favorites against libraries is the one split it cannot express,
@@ -39,6 +45,9 @@ public:
 Q_SIGNALS:
     void urlActivated(const QUrl &url);
     void newWindowRequested(const QUrl &url);
+
+    // A middle click, or the menu's Open in new tab, as in Windows 11
+    void newTabRequested(const QUrl &url);
 
     // From the recycle bin's context menu, the window owning the confirmation
     void emptyTrashRequested();
@@ -72,6 +81,19 @@ private:
     void addFolderEntry(QTreeWidgetItem *group, const QUrl &url, const QString &name,
                         const QIcon &icon);
 
+    // A folder used often, after the pinned ones
+    void addFrequentEntry(QTreeWidgetItem *group, const QUrl &url);
+
+    // Into the desktop's places, which is what Favorites lists as pinned
+    void pinFolder(const QUrl &url);
+
+    // Pinning or unpinning a row, from its pin or its menu
+    void togglePin(QTreeWidgetItem *item);
+
+    // The pin's place on the row, in the tree's viewport
+    QRect pinRect(QTreeWidgetItem *item) const;
+    bool hasPin(QTreeWidgetItem *item) const;
+
     // A placeholder child makes the triangle appear without reading the
     // subfolders, since scanning up front would stall on an unresponsive mount
     void addPlaceholderIfExpandable(QTreeWidgetItem *item, const QUrl &url);
@@ -94,6 +116,15 @@ private:
 
     KFilePlacesModel *m_places = nullptr;
     QTreeWidget      *m_tree = nullptr;
+
+    // Rebuilt with the tree, and null whenever the tree has no such heading
+    QTreeWidgetItem *m_favorites = nullptr;
+
+    // A press that landed on a pin, whose release must not open the row
+    bool m_pinPressed = false;
+
+    // The row whose pin the pointer is on, which the delegate draws lit
+    QPersistentModelIndex m_hotPin;
 
     // Watches every expanded folder, so changes made elsewhere show up here,
     // tracked so a rebuild can drop the ones its tree no longer has rows for

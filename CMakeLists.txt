@@ -45,11 +45,13 @@ add_executable(explorer
     src/aero/taskdialog.cpp
     src/aero/text.cpp
     src/ui/AboutDialog.cpp
+    src/ui/TabStrip.cpp
     src/ui/AccessDialogs.cpp
     src/data/AutoMount.cpp
     src/data/Branding.cpp
     src/data/ComputerInfo.cpp
     src/data/FileManagerService.cpp
+    src/data/FrequentFolders.cpp
     src/data/ActiveFolderService.cpp
     src/data/MenuEntries.cpp
     src/data/Settings.cpp
