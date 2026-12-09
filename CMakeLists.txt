@@ -68,6 +68,7 @@ add_executable(explorer
     src/ui/OptionsDialog.cpp
     src/ui/PropertiesDialog.cpp
     src/ui/MainWindow.cpp
+    src/ui/RunDialog.cpp
     src/ui/NavigationPane.cpp
     src/ui/PreviewPane.cpp
     src/ui/DetailsPane.cpp

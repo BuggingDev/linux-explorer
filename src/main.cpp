@@ -15,6 +15,7 @@
 #include "Locations.h"
 #include "MenuEntries.h"
 #include "data/control/OldSettings.h"
+#include "RunDialog.h"
 #include "Settings.h"
 #include <AeroQt/stylesheet.h>
 
@@ -161,11 +162,27 @@ int main(int argc, char *argv[]) {
         QStringLiteral("control-panel"),
         QStringLiteral("Open the Control Panel instead of a folder."));
     parser.addOption(controlPanelOption);
+    QCommandLineOption runOption(
+        QStringLiteral("run"),
+        QStringLiteral("Show the Run box, to start a program or open a folder, "
+                       "file or web page by typing its name."));
+    parser.addOption(runOption);
     parser.addPositionalArgument(
         QStringLiteral("url"),
         QStringLiteral("Folders to open, or files to reveal with --select."),
         QStringLiteral("[url...]"));
     parser.process(app);
+
+    // A process of its own, under its own app id so a window rule can place
+    // it, and before the handoff, since it is no Explorer window
+    if (parser.isSet(runOption)) {
+        app.setDesktopFileName(QStringLiteral("explorer-run"));
+        Aero::registerStylesheet(&app);
+        new ScrollBarUnstyler(&app);
+        Aero::setIconFallbacks({QStringLiteral("system-run"),
+                                QStringLiteral("application-x-executable")});
+        return RunDialog::exec();
+    }
 
     const bool reveal = parser.isSet(selectOption);
     QList<QUrl> urls = urlsFrom(parser.positionalArguments());
