@@ -23,6 +23,10 @@ public:
 
     bool ownsSharedName() const { return m_ownsSharedName; }
 
+    // How long a process the bus started waits for the call it was started for
+    // before giving up, having nothing to show
+    static constexpr int kDaemonIdleMs = 15000;
+
     // Hands the locations to the Explorer already running
     static bool forward(const QStringList &uris, bool reveal);
 
@@ -37,5 +41,9 @@ public Q_SLOTS:
     void ShowItemProperties(const QStringList &uriList, const QString &startupId);
 
 private:
+    // The shared name, taken whenever it is free: at start, and later when the
+    // file manager that held it quits or is removed
+    void claimSharedName();
+
     bool m_ownsSharedName = false;
 };

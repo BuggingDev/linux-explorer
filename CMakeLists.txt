@@ -155,3 +155,21 @@ install(FILES linux-explorer.desktop DESTINATION share/applications)
 # folder, which is how Win+E opens Explorer on Computer, as it does on Win7
 install(FILES linux-explorer.desktop DESTINATION share/kglobalaccel)
 install(FILES linux-controlpanel.desktop DESTINATION share/applications)
+
+# Lets the bus start Explorer for the folder and reveal requests other programs
+# send, so it does what a desktop's file manager does without a window open.
+# Named after Explorer rather than the shared name, as Dolphin's is after
+# Dolphin, and /usr/local/share comes before /usr/share on the bus's search
+# path, so with both installed this is the one the bus starts
+if(IS_ABSOLUTE "${CMAKE_INSTALL_BINDIR}")
+    set(EXPLORER_INSTALL_BINDIR "${CMAKE_INSTALL_BINDIR}")
+elseif(CMAKE_INSTALL_BINDIR)
+    set(EXPLORER_INSTALL_BINDIR "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}")
+else()
+    set(EXPLORER_INSTALL_BINDIR "${CMAKE_INSTALL_PREFIX}/bin")
+endif()
+configure_file(dbus/org.freedesktop.FileManager1.service.in
+               ${CMAKE_CURRENT_BINARY_DIR}/io.github.actuallyaridan.LinuxExplorer.FileManager1.service
+               @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/io.github.actuallyaridan.LinuxExplorer.FileManager1.service
+        DESTINATION share/dbus-1/services)

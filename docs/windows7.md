@@ -188,6 +188,22 @@ theirs. The selected tab joins the command bar below it.
 - If Dolphin also has Meta+E, turn off Dolphin's shortcut in System Settings,
   under Shortcuts.
 
+## Folders other programs open
+
+- Programs ask the desktop's file manager to show a folder or a file over
+  D-Bus, as `org.freedesktop.FileManager1`. "Open containing folder" in
+  notifications and browsers works this way.
+- Explorer installs a D-Bus service for that name,
+  `share/dbus-1/services/io.github.actuallyaridan.LinuxExplorer.FileManager1.service`.
+  With nothing running, the bus starts `explorer --daemon`, which opens no
+  window of its own. The request then arrives and opens the window. If no
+  request opens anything, the process quits after 15 seconds.
+- `/usr/local/share` comes before `/usr/share` on the bus's search path. So
+  Explorer installed into `/usr/local` is the one the bus starts, even when
+  Dolphin is installed too.
+- A running Explorer that finds the name held, for example by Dolphin's
+  `--daemon`, takes it over as soon as that program quits.
+
 ## Sources
 
 - **[FX]** Windows 7 Computer window, with groups, tiles, navigation pane, and

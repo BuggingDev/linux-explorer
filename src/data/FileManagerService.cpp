@@ -8,6 +8,7 @@
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDBusMessage>
+#include <QDBusServiceWatcher>
 #include <QList>
 #include <QMap>
 #include <QUrl>
@@ -77,15 +78,31 @@ bool FileManagerService::claim()
     bus.registerObject(ActiveFolderService::objectPath(), new ActiveFolderService(this),
                        QDBusConnection::ExportAllSlots);
 
+    claimSharedName();
+
+    // A file manager holding the shared name, such as a Dolphin started before
+    // Explorer, keeps it until it quits, and Explorer takes it over then
+    auto *watcher = new QDBusServiceWatcher(kSharedService, bus,
+                                            QDBusServiceWatcher::WatchForUnregistration,
+                                            this);
+    connect(watcher, &QDBusServiceWatcher::serviceUnregistered, this,
+            &FileManagerService::claimSharedName);
+
+    return true;
+}
+
+void FileManagerService::claimSharedName()
+{
+    QDBusConnectionInterface *busInterface = QDBusConnection::sessionBus().interface();
+    if (!busInterface)
+        return;
     // Replacement allowed, so another file manager can take it over without a
     // restart, and failure here is ordinary
     const auto shared = busInterface->registerService(
         kSharedService, QDBusConnectionInterface::DontQueueService,
         QDBusConnectionInterface::AllowReplacement);
     m_ownsSharedName = shared.isValid()
-        && shared.value() == QDBusConnectionInterface::ServiceRegistered;
-
-    return true;
+        && (shared.value() == QDBusConnectionInterface::ServiceRegistered);
 }
 
 bool FileManagerService::forward(const QStringList &uris, bool reveal)

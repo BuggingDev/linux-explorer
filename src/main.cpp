@@ -19,6 +19,8 @@
 #include "Settings.h"
 #include <AeroQt/stylesheet.h>
 
+#include <algorithm>
+
 // Native scroll bars rather than the theme's skinned ones
 //
 // They cannot be rescued one widget at a time, since while an application wide
@@ -167,6 +169,13 @@ int main(int argc, char *argv[]) {
         QStringLiteral("Show the Run box, to start a program or open a folder, "
                        "file or web page by typing its name."));
     parser.addOption(runOption);
+    // What the bus starts Explorer with for org.freedesktop.FileManager1, the
+    // call it was started for arriving next and opening the window itself
+    QCommandLineOption daemonOption(
+        QStringLiteral("daemon"),
+        QStringLiteral("Start without a window, to answer folder and reveal "
+                       "requests from other programs over D-Bus."));
+    parser.addOption(daemonOption);
     parser.addPositionalArgument(
         QStringLiteral("url"),
         QStringLiteral("Folders to open, or files to reveal with --select."),
@@ -206,8 +215,12 @@ int main(int argc, char *argv[]) {
 
     // One Explorer per session, so a second launch hands its arguments to the
     // one holding the bus name and gets out of the way
+    const bool daemon = parser.isSet(daemonOption);
     auto *service = new FileManagerService(&app);
     if (!service->claim()) {
+        // The running instance answers the bus already
+        if (daemon)
+            return 0;
         if (FileManagerService::forward(uris, reveal))
             return 0;
         // The running instance did not answer, so open a window here
@@ -230,6 +243,21 @@ int main(int argc, char *argv[]) {
     // Likewise the pill, which the chrome draws and this application supplies
     Aero::MenuButton::setPillArt(QLatin1String(Explorer::Art::CommandHover),
                                  QLatin1String(Explorer::Art::CommandPress));
+
+    // No window until the call the bus started this for arrives, and none at
+    // all if it never does: then there is nothing to show and nothing to quit
+    if (daemon) {
+        QTimer::singleShot(FileManagerService::kDaemonIdleMs, &app, [] {
+            const QWidgetList windows = QApplication::topLevelWidgets();
+            const bool shown = std::any_of(windows.cbegin(), windows.cend(),
+                                           [](const QWidget *window) {
+                return window->isVisible();
+            });
+            if (!shown)
+                QCoreApplication::quit();
+        });
+        return app.exec();
+    }
 
     const QString startupId = FileManagerService::startupId();
     if (reveal)
