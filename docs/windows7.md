@@ -124,6 +124,14 @@ Pixel sizes were measured on the 96 DPI Windows 7 screenshots listed under
 - KDE's Recent Locations place is shown as Recent Places.
 - The four libraries are always shown when their folders exist, whether or not
   they are bookmarked. A library hidden in the places panel stays hidden.
+- KIO bookmarks the standard folders only when it first writes the places file
+  (`user-places.xbel`), and only those that exist then. A Downloads folder made
+  later, by a browser for instance, is never bookmarked, so Favorites would lack
+  it. Explorer bookmarks the desktop and downloads folders itself the first
+  time it finds them missing, after the desktop as in Windows 7. It does this
+  once per folder, remembered in `DefaultFavoritesAdded`, so a folder unpinned
+  afterwards stays off. The folders themselves come from xdg-user-dirs, which a
+  Plasma session runs at login; without it the libraries are not there either.
 - Windows 7 has no frequent folders. This fork adds the Quick access list from
   Windows 10 and 11 to Favorites, drawn in the Windows 7 style [FEW][QA3932110]:
   - Pinned folders come first. They are the places from the places panel, so

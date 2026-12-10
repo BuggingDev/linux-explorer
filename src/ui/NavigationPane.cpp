@@ -218,6 +218,61 @@ bool isLibraryPlace(const QUrl &url)
     return false;
 }
 
+// The place for a folder, shown or hidden
+QModelIndex placeFor(const KFilePlacesModel *places, const QUrl &url)
+{
+    for (int row = 0; row < places->rowCount(); ++row) {
+        const QModelIndex index = places->index(row, 0);
+        if (places->url(index).matches(url, QUrl::StripTrailingSlash))
+            return index;
+    }
+    return {};
+}
+
+// Win7's Favorites start with the desktop and the downloads. KIO bookmarks the
+// standard folders only when it first writes the places file, so a file older
+// than the folder never gets it, as when a browser makes the downloads folder
+// later. Each is bookmarked the first time it exists, and only that once, so
+// one the user unpins stays away
+void addDefaultFavorites(KFilePlacesModel *places)
+{
+    // The places file is shared, so the first pane does it for every window
+    static bool done = false;
+    if (done)
+        return;
+    done = true;
+
+    const struct {
+        QStandardPaths::StandardLocation location;
+        QString name;
+        QString icon;
+    } favorites[] = {
+        {QStandardPaths::DesktopLocation, NavigationPane::tr("Desktop"),
+         QStringLiteral("user-desktop")},
+        {QStandardPaths::DownloadLocation, NavigationPane::tr("Downloads"),
+         QStringLiteral("folder-downloads")},
+    };
+
+    const QStringList added = Settings::defaultFavoritesAdded();
+    QStringList now = added;
+    QModelIndex previous;
+    for (const auto &favorite : favorites) {
+        const QString dir = QDir::cleanPath(QStandardPaths::writableLocation(favorite.location));
+        if (dir.isEmpty() || dir == QDir::homePath() || !QFileInfo(dir).isDir())
+            continue;
+        const QUrl url = QUrl::fromLocalFile(dir);
+        if (!added.contains(dir)) {
+            // After the one before it, in Win7's order
+            if (!placeFor(places, url).isValid())
+                places->addPlace(favorite.name, url, favorite.icon, QString(), previous);
+            now.append(dir);
+        }
+        previous = placeFor(places, url);
+    }
+    if (now != added)
+        Settings::setDefaultFavoritesAdded(now);
+}
+
 // On a worker thread, since a folder on an unresponsive mount can take seconds
 // to list and on the main thread that freezes the whole window
 QList<QUrl> scanSubdirectories(const QUrl &url)
@@ -374,6 +429,9 @@ NavigationPane::NavigationPane(QWidget *parent)
         addPlaceholder(item);
         populateChildren(item);
     });
+
+    // Before the model's signals are connected, the tree not being built yet
+    addDefaultFavorites(m_places);
 
     // The model repopulates asynchronously and on every plug or unplug, so the
     // tree is rebuilt rather than patched

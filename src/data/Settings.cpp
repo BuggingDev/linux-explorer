@@ -303,6 +303,16 @@ void addRecentPath(const QString &path)
     QSettings().setValue(key("RecentPaths"), paths);
 }
 
+QStringList defaultFavoritesAdded()
+{
+    return QSettings().value(key("DefaultFavoritesAdded")).toStringList();
+}
+
+void setDefaultFavoritesAdded(const QStringList &paths)
+{
+    QSettings().setValue(key("DefaultFavoritesAdded"), paths);
+}
+
 ViewMode defaultViewMode()
 {
     const int stored = QSettings().value(key("DefaultMode"), int(ViewMode::Details)).toInt();

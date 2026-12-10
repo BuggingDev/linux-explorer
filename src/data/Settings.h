@@ -60,6 +60,11 @@ void setViewModeFor(const QUrl &url, ViewMode mode);
 QStringList recentPaths();
 void addRecentPath(const QString &path);
 
+// Win7's default Favorites, the desktop and the downloads, already bookmarked
+// in the places file once, so one unpinned is not bookmarked again
+QStringList defaultFavoritesAdded();
+void setDefaultFavoritesAdded(const QStringList &paths);
+
 // Win7's use check boxes to select items
 bool useCheckBoxes();
 void setUseCheckBoxes(bool use);
