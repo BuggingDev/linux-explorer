@@ -30,8 +30,8 @@ constexpr int kMaxTabWidth = 184;
 constexpr int kMinTabWidth = 72;
 constexpr int kTabGap = 2;
 
-// The selected tab stands two pixels taller than the rest, as on Windows 7
-constexpr int kInactiveTop = 4;
+// The selected tab stands a few pixels taller than the rest, as on Windows 7
+constexpr int kInactiveTop = 5;
 constexpr int kSelectedTop = 2;
 
 constexpr int kNewTabWidth = 28;
@@ -52,22 +52,25 @@ constexpr int kDropSwitchDelay = 600;
 // window comes to the front of the others it is over
 constexpr int kRaiseDelay = 450;
 
-// Windows 7's tab control colours, the resting tabs left partly see-through so
-// the glass behind them still shows as it does through Internet Explorer's
-const QColor kIdleBorder(58, 72, 92, 150);
-const QColor kIdleTop(255, 255, 255, 200);
-const QColor kIdleBottom(222, 231, 243, 175);
-const QColor kHotBorder(60, 127, 177, 230);
-const QColor kHotTop(234, 246, 253, 240);
-const QColor kHotMid(217, 240, 252, 240);
-const QColor kHotLow(190, 230, 253, 240);
-const QColor kHotBottom(167, 217, 245, 240);
-const QColor kBevel(255, 255, 255, 150);
-const QColor kText(0x1E, 0x1E, 0x1E);
+// Windows 7's tab colours: the resting tabs left partly see-through so
+// the glass behind them still shows, as through Internet Explorer's
+// tabs, the hovered one lit the way Aero glass lights under the pointer
+const QColor kIdleBorder(70, 92, 115, 140);
+const QColor kIdleTop(235, 242, 250, 148);
+const QColor kIdleBottom(178, 201, 226, 128);
+const QColor kHotBorder(95, 167, 227, 235);
+const QColor kHotTop(255, 255, 255, 246);
+const QColor kHotMid(204, 232, 255, 242);
+const QColor kHotLow(183, 221, 253, 240);
+const QColor kHotBottom(168, 218, 246, 238);
+const QColor kBevel(255, 255, 255, 160);
+const QColor kText(38, 52, 66);
 
-const QColor kSelectedFillTop(251, 254, 255, 245);
-const QColor kSelectedFillBottom(212, 228, 242, 240);
-const QColor kSelectedBorder(93, 117, 139, 200);
+const QColor kSelectedFillTop(255, 255, 255, 250);
+const QColor kSelectedFillMid(238, 247, 253, 244);
+const QColor kSelectedFillLow(214, 233, 246, 240);
+const QColor kSelectedFillBottom(203, 225, 242, 238);
+const QColor kSelectedBorder(70, 97, 126, 195);
 
 // The inner highlight runs around the top and sides of a tab.
 QPainterPath tabOutline(const QRectF &r)
@@ -424,8 +427,8 @@ void TabStrip::paintTab(QPainter &painter, int index, const QRect &rect) const
     QLinearGradient fill(r.topLeft(), r.bottomLeft());
     if (selected) {
         fill.setColorAt(0.0, kSelectedFillTop);
-        fill.setColorAt(0.48, QColor(238, 247, 253, 240));
-        fill.setColorAt(0.55, QColor(218, 233, 245, 240));
+        fill.setColorAt(0.48, kSelectedFillMid);
+        fill.setColorAt(0.55, kSelectedFillLow);
         fill.setColorAt(1.0, kSelectedFillBottom);
     } else if (hot) {
         fill.setColorAt(0.0, kHotTop);
@@ -439,8 +442,11 @@ void TabStrip::paintTab(QPainter &painter, int index, const QRect &rect) const
     painter.fillPath(tabShape(r), fill);
 
     // The white inner edge Windows 7 gives its tabs and glass buttons
-    if (!selected) {
-        painter.setPen(QPen(kBevel, 1));
+    {
+        QColor bevel = kBevel;
+        if (selected)
+            bevel.setAlpha(185);
+        painter.setPen(QPen(bevel, 1));
         painter.drawPath(tabOutline(r.adjusted(1, 1, -1, 0)));
     }
 
@@ -450,7 +456,9 @@ void TabStrip::paintTab(QPainter &painter, int index, const QRect &rect) const
     else if (hot)
         border = kHotBorder;
     painter.setPen(QPen(border, 1));
-    painter.drawPath(tabShape(r));
+    // The selected tab runs into the content below it, so it has no
+    // bottom edge; the resting tabs sit on the glass with theirs
+    painter.drawPath(selected ? tabOutline(r) : tabShape(r));
     painter.restore();
 
     // The icon and the name, the name stopping short of the close button
@@ -471,7 +479,8 @@ void TabStrip::paintTab(QPainter &painter, int index, const QRect &rect) const
     const QRect textRect(iconRect.right() + 6, rect.top(), textRight - iconRect.right() - 6,
                          rect.height());
     if (textRect.width() > 4) {
-        painter.setPen(selected ? QColor(Qt::black) : kText);
+        painter.setPen(selected ? QColor(Qt::black)
+                                : (hot ? QColor(25, 35, 45) : kText));
         const QString text = fontMetrics().elidedText(tab.text, Qt::ElideRight,
                                                       textRect.width());
         painter.drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextSingleLine, text);
@@ -568,6 +577,16 @@ void TabStrip::paintEvent(QPaintEvent *)
 {
     QPainter painter(this);
     painter.setClipRect(QRect(kLeftMargin, 0, available() + 1, kHeight));
+
+    // The glass's own light along the empty row, so the frame keeps
+    // its depth behind the tabs
+    {
+        QLinearGradient sheen(QPointF(0, 0), QPointF(0, kHeight));
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 30));
+        sheen.setColorAt(0.45, QColor(255, 255, 255, 0));
+        sheen.setColorAt(1.0, QColor(30, 50, 75, 16));
+        painter.fillRect(QRect(0, 0, width(), kHeight), sheen);
+    }
 
     // A tab on its way in tints the whole strip, so the landing strip is
     // obvious from anywhere in the window, not only at the insertion gap

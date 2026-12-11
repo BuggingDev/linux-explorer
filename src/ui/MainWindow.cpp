@@ -3393,12 +3393,12 @@ QPixmap MainWindow::tabDragPixmap(const QUrl &url, const QString &label)
     QPainterPath path;
     path.addRoundedRect(tabRect, 6, 6);
     QLinearGradient fill(tabRect.topLeft(), tabRect.bottomLeft());
-    fill.setColorAt(0.0, QColor(251, 254, 255, 250));
+    fill.setColorAt(0.0, QColor(255, 255, 255, 250));
     fill.setColorAt(0.48, QColor(238, 247, 253, 250));
-    fill.setColorAt(0.55, QColor(218, 233, 245, 250));
-    fill.setColorAt(1.0, QColor(212, 228, 242, 250));
+    fill.setColorAt(0.55, QColor(214, 233, 246, 250));
+    fill.setColorAt(1.0, QColor(203, 225, 242, 250));
     painter.fillPath(path, fill);
-    painter.setPen(QPen(QColor(93, 117, 139, 255), 1));
+    painter.setPen(QPen(QColor(70, 97, 126, 255), 1));
     painter.setBrush(Qt::NoBrush);
     painter.drawPath(path);
 
