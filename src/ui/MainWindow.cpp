@@ -2641,6 +2641,9 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
     if (m_tabDragActive && event->type() == QEvent::KeyPress
         && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape)
         m_tabDragEscaped = true;
+    if (m_tabDragActive && event->type() == QEvent::KeyRelease
+        && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape)
+        m_tabDragEscaped = true;
 
     if (watched == m_navBar && event->type() == QEvent::Resize)
         QTimer::singleShot(0, this, &MainWindow::layoutNavigationJoin);
@@ -3456,6 +3459,17 @@ void DropAnchorAdaptor::report(const QString &token, const QString &xy)
 
 namespace {
 
+void ensureDropAnchorRegistered(QDBusConnection &bus)
+{
+    if (s_dropAnchor.registered)
+        return;
+    bus.registerService(QStringLiteral("org.explorer.DropAnchor"));
+    auto *owner = new QObject(qApp);
+    new DropAnchorAdaptor(owner);
+    bus.registerObject(QStringLiteral("/DropAnchor"), owner);
+    s_dropAnchor.registered = true;
+}
+
 // Runs one KWin script body reporting a point back over D-Bus (the body
 // calls the DropAnchorAdaptor with "@TOKEN@" as its token), waiting for
 // the answer in a nested event loop
@@ -3471,13 +3485,7 @@ std::optional<QPoint> queryPointViaScript(const QString &body)
         anchor.unavailable = true;
         return std::nullopt;
     }
-    if (!anchor.registered) {
-        bus.registerService(QStringLiteral("org.explorer.DropAnchor"));
-        auto *owner = new QObject(qApp);
-        new DropAnchorAdaptor(owner);
-        bus.registerObject(QStringLiteral("/DropAnchor"), owner);
-        anchor.registered = true;
-    }
+    ensureDropAnchorRegistered(bus);
 
     const QString token = QStringLiteral("%1-%2")
                               .arg(QCoreApplication::applicationPid())
@@ -3632,15 +3640,31 @@ void MainWindow::tearOffTab(int index, const QPoint &grab)
     m_tabDragActive = false;
     drag->deleteLater();
 
+    // What the drag left behind is decided a turn later, once the event
+    // that ended it has finished being applied (see finishTearOff)
+    QTimer::singleShot(0, this,
+                       [this, self, state, originalIndex, loneTab, stripOrigin,
+                        clientOrigin, grab] {
+        if (self)
+            finishTearOff(state, originalIndex, loneTab, stripOrigin,
+                          clientOrigin, grab);
+    });
+
+}
+
+void MainWindow::finishTearOff(const TabState &state, int originalIndex, bool loneTab,
+                               const QPoint &stripOrigin,
+                               const std::optional<QPoint> &clientOrigin, const QPoint &grab)
+{
     // Esc ends a drag without the button coming up, and the drag takes
     // the press for itself before any filter here can see it: the tab
     // still being held down is the abort's signature, where a drop has
-    // already let go
+    // already let go. Read here, a turn after the drag, once the event
+    // that ended it has finished being applied — read during that
+    // dispatch the state still showed the button down for every drop,
+    // and every let-go tab was put back as if escaped from
     if (!m_tabDragConsumed && (QGuiApplication::mouseButtons() & Qt::LeftButton))
         m_tabDragEscaped = true;
-
-    if (!self)
-        return;
 
     // Joined elsewhere: a lone tab's window has nothing left to show
     if (m_tabDragConsumed) {

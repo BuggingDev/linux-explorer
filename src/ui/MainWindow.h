@@ -404,6 +404,13 @@ private:
     // holding the tab where it was held, and follows until the button is let go
     void tearOffTab(int index, const QPoint &grab);
 
+    // What a finished tab drag left behind, decided a turn after it
+    // ended: joined elsewhere, escaped from, or let go somewhere to
+    // open as a window of its own there
+    void finishTearOff(const TabState &state, int originalIndex, bool loneTab,
+                       const QPoint &stripOrigin,
+                       const std::optional<QPoint> &clientOrigin, const QPoint &grab);
+
     // Puts a just-shown window where its tab was let go. Wayland clients
     // cannot place themselves, so on KWin this asks the compositor's
     // scripting to set the frame geometry after the map instead
