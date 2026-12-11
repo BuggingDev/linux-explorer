@@ -3433,6 +3433,7 @@ struct DropAnchor {
     bool ready = false;
     bool registered = false;
     bool unavailable = false;
+    qint64 unavailableSince = 0;
     int failures = 0;
 };
 DropAnchor s_dropAnchor;
@@ -3476,13 +3477,21 @@ void ensureDropAnchorRegistered(QDBusConnection &bus)
 std::optional<QPoint> queryPointViaScript(const QString &body)
 {
     DropAnchor &anchor = s_dropAnchor;
-    if (anchor.unavailable)
-        return std::nullopt;
+    // Given up on for a while after repeated failures, but tried again
+    // later: a transiently unreachable compositor must not degrade
+    // every drop until the process happens to restart
+    if (anchor.unavailable) {
+        if (QDateTime::currentMSecsSinceEpoch() - anchor.unavailableSince < 10000)
+            return std::nullopt;
+        anchor.unavailable = false;
+        anchor.failures = 0;
+    }
 
     QDBusConnection bus = QDBusConnection::sessionBus();
     if (!bus.isConnected()
         || !bus.interface()->isServiceRegistered(QStringLiteral("org.kde.KWin"))) {
         anchor.unavailable = true;
+        anchor.unavailableSince = QDateTime::currentMSecsSinceEpoch();
         return std::nullopt;
     }
     ensureDropAnchorRegistered(bus);
@@ -3517,7 +3526,7 @@ std::optional<QPoint> queryPointViaScript(const QString &body)
     kwin.callWithArgumentList(QDBus::NoBlock, QStringLiteral("start"), {});
     QEventLoop loop;
     anchor.loop = &loop;
-    QTimer::singleShot(600, &loop, &QEventLoop::quit);
+    QTimer::singleShot(350, &loop, &QEventLoop::quit);
     loop.exec();
     anchor.loop = nullptr;
 
@@ -3526,8 +3535,10 @@ std::optional<QPoint> queryPointViaScript(const QString &body)
     QFile::remove(filePath);
 
     if (!anchor.ready) {
-        if (++anchor.failures >= 2)
+        if (++anchor.failures >= 2) {
             anchor.unavailable = true;
+            anchor.unavailableSince = QDateTime::currentMSecsSinceEpoch();
+        }
         qWarning() << "drop-anchor: no answer from KWin, the drop place will be off";
         return std::nullopt;
     }
@@ -3699,6 +3710,20 @@ void MainWindow::finishTearOff(const TabState &state, int originalIndex, bool lo
         window->setWindowState(window->windowState()
                                & ~(Qt::WindowMaximized | Qt::WindowFullScreen));
         window->resize(size);
+        // Shown through a short fade, so a dropped window settles in
+        // instead of snapping onto the desktop at full strength; the
+        // animation lives on the window and dies with it
+        window->setWindowOpacity(0.0);
+        const auto fadeIn = [window] {
+            auto *anim = new QPropertyAnimation(window, "windowOpacity", window);
+            anim->setDuration(140);
+            anim->setEasingCurve(QEasingCurve::OutCubic);
+            anim->setStartValue(0.0);
+            anim->setEndValue(1.0);
+            connect(anim, &QPropertyAnimation::finished, anim,
+                    &QPropertyAnimation::deleteLater);
+            anim->start();
+        };
         const bool wayland = QGuiApplication::platformName()
                                  .startsWith(QLatin1String("wayland"));
         QPoint dropPos = QCursor::pos();
@@ -3728,14 +3753,16 @@ void MainWindow::finishTearOff(const TabState &state, int originalIndex, bool lo
             window->show();
             window->raise();
             window->activateWindow();
+            fadeIn();
         } else {
             // Briefly: the script's listener must be the one that has run
             // before this window maps, or its arrival is never delivered
             // to it and the window keeps the compositor's own placement
-            QTimer::singleShot(180, window, [window] {
+            QTimer::singleShot(180, window, [window, fadeIn] {
                 window->show();
                 window->raise();
                 window->activateWindow();
+                fadeIn();
             });
         }
         if (loneTab) {

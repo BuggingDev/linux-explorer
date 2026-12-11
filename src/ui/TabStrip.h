@@ -119,7 +119,16 @@ private:
 
     void paintTab(QPainter &painter, int index, const QRect &rect) const;
     void paintClose(QPainter &painter, const QRect &rect, bool selected,
-                    bool hot, bool pressed) const;
+                    bool hot, bool pressed, qreal fade) const;
+
+    // Lightweight motion, painted from offsets eased on one timer that
+    // only runs while something is still moving: tabs displaced by a
+    // reorder glide home, a tab being put in grows into its slot, the
+    // drop ghost slides to where it would land, and a close cross
+    // fades with the tab it belongs to. Nothing animates at rest
+    void startAnim();
+    void animTick();
+    bool animSettled() const;
     void paintNewTab(QPainter &painter) const;
 
     void updateHover(const QPoint &pos);
@@ -169,4 +178,15 @@ private:
     int m_flashFirst = -1;
     int m_flashLast = -1;
     QTimer m_flashTimer;
+
+    // Per-tab animation state, parallel to m_tabs: how far the tab is
+    // drawn from its slot, how much of it has grown in, and how far
+    // its close cross has faded in
+    QList<qreal> m_glide;
+    QList<qreal> m_open;
+    QList<qreal> m_closeFade;
+
+    // The drop ghost's eased left edge, or -1 when no ghost is shown
+    qreal m_ghostX = -1;
+    QTimer m_animTimer;
 };

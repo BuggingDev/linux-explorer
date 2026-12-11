@@ -189,6 +189,10 @@ inner border. Explorer then places the window buttons beside the tabs.
   by script, before the drag and a moment after the button comes up,
   and the new window is moved there by a KWin script just after it
   maps); Esc during the drag puts it back where it was taken from.
+  Tabs the drag lays aside glide into their new places, a tab coming
+  in grows into its slot, the drop ghost slides to where it would
+  land, and a window opened by a drop fades in — all over about a
+  tenth of a second, with nothing in motion at rest.
   (Dropping it on a window's body does nothing, as in Windows 11: the row
   is the target.) A window's only tab travels the same way when pulled
   out of the row — its window closes behind it as the tab picture travels,
