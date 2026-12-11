@@ -8,9 +8,12 @@
 #include <Solid/OpticalDrive>
 #include <Solid/StorageVolume>
 
+#include <QFile>
 #include <QHash>
 #include <QModelIndex>
 #include <QObject>
+
+#include <mntent.h>
 
 namespace DriveLabel {
 
@@ -137,6 +140,33 @@ QString fileSystemType(const KFilePlacesModel *places, const QModelIndex &index)
         return QObject::tr("RAW");
 
     return formatFsType(volume->fsType());
+}
+
+QList<MountedWindowsDrive> mountedWindowsDrives()
+{
+    // WSL mounts these volumes outside Solid. The mount table gives their
+    // drive letters without querying capacity on the UI thread.
+    QList<MountedWindowsDrive> drives;
+    FILE *mounts = setmntent("/proc/self/mounts", "r");
+    if (!mounts)
+        return drives;
+
+    struct mntent entry;
+    char buffer[4096];
+    while (getmntent_r(mounts, &entry, buffer, sizeof(buffer))) {
+        const QByteArray type(entry.mnt_type);
+        const QByteArray source(entry.mnt_fsname);
+        if ((type != "9p" && type != "drvfs") || source.size() != 3
+            || !QChar::fromLatin1(source[0]).isLetter() || !source.endsWith(":\\")) {
+            continue;
+        }
+
+        const QUrl url = QUrl::fromLocalFile(QFile::decodeName(entry.mnt_dir));
+        const QString name = QObject::tr("Windows (%1:)").arg(QChar::fromLatin1(source[0]).toUpper());
+        drives.append({url, name});
+    }
+    endmntent(mounts);
+    return drives;
 }
 
 } // namespace DriveLabel

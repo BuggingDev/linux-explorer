@@ -11,6 +11,7 @@
 #include <KIO/Global>
 
 #include <QApplication>
+#include <QDebug>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QItemSelectionModel>
@@ -20,9 +21,11 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPolygon>
+#include <QRubberBand>
 #include <QScrollArea>
 #include <QSortFilterProxyModel>
 #include <QStackedWidget>
+#include <QStyleOption>
 #include <QStyledItemDelegate>
 #include <QTreeView>
 #include <QVBoxLayout>
@@ -31,19 +34,19 @@
 
 namespace {
 
-// Win7's tile, measured on 96 DPI Win7 screenshots: 250x52 with a 4px gap both
-// ways, the 48px icon 4px in from the left, the text starting 53px right of the
-// icon's edge, the name's capitals 5px from the top, the bar 5px below them and
-// the free space line's capitals 4px below the bar
-constexpr int kTileWidth = 250;
-constexpr int kTileSpacingH = 4;
-constexpr int kTileSpacingV = 4;
-constexpr int kTileIconInset = 4;
-constexpr int kTileTextOffset = 53;
-constexpr int kNameCapTop = 5;
+// The drive grid uses the available width and adds a column when a full tile fits.
+constexpr int kMinTileWidth = 230;
+constexpr int kMaxTileWidth = 300;
+constexpr int kTileSpacingH = 10;
+constexpr int kTileSpacingV = 8;
+constexpr int kGridRightInset = 12;
+constexpr int kTileIconInset = 7;
+constexpr int kTileTextOffset = 46;
+constexpr int kTileTextRight = 8;
+constexpr int kNameCapTop = 8;
 constexpr int kCapToBar = 5;
 constexpr int kBarToCap = 4;
-constexpr int kTileMinHeight = 52;
+constexpr int kTileMinHeight = 58;
 
 // The group heading, measured the same way: the triangle 14px left of the
 // title, the title's capitals 21px above the first tile and 11px below the
@@ -58,7 +61,7 @@ constexpr auto kHeadingRule = "#E2E2E2";
 constexpr int kIconGap = 10;
 constexpr int kLineGap = 3;
 
-// 52px at Win7's 9pt Segoe UI, growing with a larger font
+// The minimum also leaves room around an icon with the standard font.
 int tileHeight(const QFontMetrics &metrics)
 {
     const int bottom = kNameCapTop + metrics.capHeight() + kCapToBar
@@ -94,9 +97,9 @@ QModelIndex indexForUrl(const QAbstractItemModel *model, const QUrl &url)
 // the drive model's
 class DriveFilter : public QSortFilterProxyModel {
 public:
-    DriveFilter(int category, QObject *parent = nullptr)
+    DriveFilter(const QList<int> &categories, QObject *parent = nullptr)
         : QSortFilterProxyModel(parent)
-        , m_category(category)
+        , m_categories(categories)
     {
     }
 
@@ -105,11 +108,11 @@ protected:
     {
         const QModelIndex index =
             sourceModel()->index(row, ComputerModel::Name, parent);
-        return index.data(ComputerModel::CategoryRole).toInt() == m_category;
+        return m_categories.contains(index.data(ComputerModel::CategoryRole).toInt());
     }
 
 private:
-    int m_category;
+    QList<int> m_categories;
 };
 
 // Win7's group heading: a triangle, the title with its count and a rule from
@@ -241,7 +244,7 @@ void paintTileText(QPainter *painter, const QRect &area, const QFontMetrics &met
                  drive.primary);
 
         const int barTop = nameCap + metrics.capHeight() + kCapToBar;
-        const QRect barRect(area.left(), barTop, qMin(Aero::kCapacityBarWidth, area.width()),
+        const QRect barRect(area.left(), barTop, area.width(),
                             Aero::kCapacityBarHeight);
         Aero::paintCapacityBar(painter, barRect, drive.percentUsed,
                                Explorer::Art::capacityBar());
@@ -313,13 +316,14 @@ public:
 
     void setLayout(Layout layout) { m_layout = layout; }
     void setRowWidth(int width) { m_rowWidth = width; }
+    void setTileWidth(int width) { m_tileWidth = width; }
 
     QSize sizeHint(const QStyleOptionViewItem &option,
                    const QModelIndex &index) const override
     {
         switch (m_layout) {
         case Tile:
-            return QSize(kTileWidth, tileHeight(option.fontMetrics));
+            return QSize(m_tileWidth, tileHeight(option.fontMetrics));
         case Content:
             return QSize(qMax(m_rowWidth, 160), contentHeight(option.fontMetrics));
         case Standard:
@@ -348,7 +352,7 @@ public:
         style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
 
         const bool selected = opt.state & QStyle::State_Selected;
-        const int iconSize = (m_layout == Tile) ? 48 : 32;
+        const int iconSize = (m_layout == Tile) ? 38 : 32;
 
         QRect iconRect;
         QRect textArea;
@@ -357,7 +361,7 @@ public:
             iconRect = QRect(tile.left() + kTileIconInset,
                              tile.top() + (tile.height() - iconSize) / 2, iconSize, iconSize);
             const int textLeft = iconRect.left() + kTileTextOffset;
-            textArea = QRect(textLeft, tile.top(), tile.right() - 3 - textLeft + 1, tile.height());
+            textArea = QRect(textLeft, tile.top(), tile.right() - kTileTextRight - textLeft + 1, tile.height());
         } else {
             const QRect body = option.rect.adjusted(3, 4, -3, -4);
             iconRect = QRect(body.left(), body.top() + (body.height() - iconSize) / 2,
@@ -397,7 +401,7 @@ private:
 
         // A pseudo filesystem can report nothing at all
         if (drive.sizeKnown && total > 0) {
-            const double used = double(total - available);
+            const double used = double(total - qMin(available, total));
             drive.percentUsed = qRound(100.0 * used / double(total));
         }
 
@@ -422,6 +426,7 @@ private:
 
     Layout m_layout = Tile;
     int m_rowWidth = 400;
+    int m_tileWidth = kMinTileWidth;
 };
 
 // One section's drives, and the page scrolls as a whole so a section is laid
@@ -442,6 +447,23 @@ public:
     // Content rows span the viewport, so their width is restated on resize
     void setFullWidthRows(bool on) { m_fullWidthRows = on; }
 
+    void setDriveGrid(bool on) { m_driveGrid = on; }
+
+    void updateDriveGrid()
+    {
+        if (!m_driveGrid)
+            return;
+        const int width = qMax(1, viewport()->width() - kGridRightInset);
+        const int count = model() ? model()->rowCount(rootIndex()) : 0;
+        const int columns = qMax(1, qMin(count, width / (kMinTileWidth + kTileSpacingH)));
+        const int cell = qMin(kMaxTileWidth + kTileSpacingH, width / columns);
+        const QSize grid(cell, tileHeight(fontMetrics()) + kTileSpacingV);
+        if (grid != gridSize()) {
+            static_cast<DriveDelegate *>(itemDelegate())->setTileWidth(qMax(1, cell - kTileSpacingH));
+            setGridSize(grid);
+        }
+    }
+
     // From the grid rather than the view's own hint, which reports the layout
     // already performed rather than the one for the width about to be given,
     // and so clipped a section that had wrapped
@@ -452,7 +474,8 @@ public:
             return QSize(0, 0);
 
         const QSize grid = gridSize();
-        const int width = qMax(viewport()->width(), 1);
+        const int width = qMax(1, viewport()->width()
+                                   - (m_driveGrid ? kGridRightInset : 0));
 
         if (viewMode() == QListView::IconMode && isWrapping()) {
             const int cell = qMax(1, grid.width());
@@ -485,6 +508,7 @@ protected:
                 ->setRowWidth(viewport()->width());
             setGridSize(QSize(viewport()->width(), gridSize().height()));
         }
+        updateDriveGrid();
 
         updateGeometry();
     }
@@ -515,6 +539,30 @@ protected:
 
 private:
     bool m_fullWidthRows = false;
+    bool m_driveGrid = false;
+};
+
+// The rubber band, a transparent layer over where the band is, so the sections
+// paint beneath it and the mouse passes through to them
+class BandLayer : public QWidget {
+public:
+    explicit BandLayer(QWidget *parent)
+        : QWidget(parent)
+    {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        QStyleOptionRubberBand option;
+        option.initFrom(this);
+        option.shape = QRubberBand::Rectangle;
+        option.opaque = false;
+        option.rect = rect();
+        style()->drawControl(QStyle::CE_RubberBand, &option, &painter, this);
+    }
 };
 
 } // namespace
@@ -563,18 +611,24 @@ void ComputerView::buildSections()
     layout->setContentsMargins(8, 7, 18, 14);
     layout->setSpacing(0);
 
-    addSection(layout, tr("Hard Disk Drives"), ComputerModel::HardDiskDrives);
-    addSection(layout, tr("Devices with Removable Storage"), ComputerModel::RemovableStorage);
-    addSection(layout, tr("Portable Devices"), ComputerModel::PortableDevices);
-    addSection(layout, tr("Network Location"), ComputerModel::NetworkLocations);
-    addSection(layout, tr("Other"), ComputerModel::OtherItems);
+    addSection(layout, tr("Devices and Drives"), {ComputerModel::HardDiskDrives,
+                                                 ComputerModel::RemovableStorage,
+                                                 ComputerModel::PortableDevices});
+    addSection(layout, tr("Network Location"), {ComputerModel::NetworkLocations});
+    addSection(layout, tr("Other"), {ComputerModel::OtherItems});
     layout->addStretch(1);
 
     m_scroll->setWidget(content);
     m_stack->addWidget(m_scroll);
+
+    // A rubber band from the empty space between the sections, which no one
+    // section's view would start on its own
+    m_scroll->viewport()->installEventFilter(this);
+    m_bandLayer = new BandLayer(m_scroll->viewport());
+    m_bandLayer->hide();
 }
 
-void ComputerView::addSection(QVBoxLayout *layout, const QString &title, int category)
+void ComputerView::addSection(QVBoxLayout *layout, const QString &title, const QList<int> &categories)
 {
     Section section;
     section.title = title;
@@ -589,7 +643,7 @@ void ComputerView::addSection(QVBoxLayout *layout, const QString &title, int cat
     header->setText(title);
     box->addWidget(header);
 
-    section.filter = new DriveFilter(category, this);
+    section.filter = new DriveFilter(categories, this);
     section.filter->setSourceModel(m_model);
 
     auto *list = new DriveList;
@@ -598,6 +652,7 @@ void ComputerView::addSection(QVBoxLayout *layout, const QString &title, int cat
     list->setModel(section.filter);
     list->setModelColumn(ComputerModel::Name);
     list->setItemDelegate(new DriveDelegate(list));
+    list->viewport()->installEventFilter(this);
     list->setFrameShape(QFrame::NoFrame);
     list->setContextMenuPolicy(Qt::CustomContextMenu);
     list->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -608,8 +663,7 @@ void ComputerView::addSection(QVBoxLayout *layout, const QString &title, int cat
     // Everything downstream acts on a single drive
     list->setSelectionMode(QAbstractItemView::SingleSelection);
     Aero::setPointSize(list, 9);
-    // The tiles start 5px right of the heading's triangle, 3px of which come
-    // from the grid cell centring the 250px tile in its 254px
+    // Align the tiles with the drive section rather than the window frame.
     auto *indent = new QHBoxLayout;
     indent->setContentsMargins(4, 0, 0, 0);
     indent->setSpacing(0);
@@ -728,6 +782,7 @@ void ComputerView::applyMode()
 
         view->setIconSize(QSize(iconSize, iconSize));
         view->setFullWidthRows(m_mode == Settings::ViewMode::Content);
+        view->setDriveGrid(m_mode == Settings::ViewMode::Tiles);
 
         switch (m_mode) {
         case Settings::ViewMode::List:
@@ -748,8 +803,7 @@ void ComputerView::applyMode()
             view->setFlow(QListView::LeftToRight);
             view->setWrapping(true);
             view->setWordWrap(false);
-            view->setGridSize(QSize(kTileWidth + kTileSpacingH,
-                                    tileHeight(metrics) + kTileSpacingV));
+            view->updateDriveGrid();
             break;
 
         case Settings::ViewMode::Content:
@@ -789,6 +843,7 @@ void ComputerView::updateSections()
         section.container->setVisible(count > 0);
         static_cast<GroupHeader *>(section.heading)->setText(
             QStringLiteral("%1 (%2)").arg(section.title).arg(count));
+        static_cast<DriveList *>(section.view)->updateDriveGrid();
         section.view->updateGeometry();
     }
 }
@@ -865,6 +920,108 @@ bool ComputerView::stepToNeighbour(QListView *from, int direction)
         next += direction;
     }
     return false;
+}
+
+void ComputerView::endBand()
+{
+    m_banding = false;
+    m_bandLayer->hide();
+    if (m_bandGrab)
+        m_bandGrab->releaseMouse();
+    m_bandGrab = nullptr;
+}
+
+bool ComputerView::eventFilter(QObject *watched, QEvent *event)
+{
+    const QEvent::Type type = event->type();
+    if (type == QEvent::MouseButtonPress || type == QEvent::MouseButtonRelease)
+        qWarning("BANDDBG cv type=%d watched=%s banding=%d", int(type), watched->metaObject()->className(), int(m_banding));
+    if (type != QEvent::MouseButtonPress && type != QEvent::MouseMove
+        && type != QEvent::MouseButtonRelease)
+        return QWidget::eventFilter(watched, event);
+
+    auto *mouse = static_cast<QMouseEvent *>(event);
+    QWidget *page = m_scroll->viewport();
+    const QPoint at = page->mapFromGlobal(mouse->globalPosition().toPoint());
+
+    switch (type) {
+    case QEvent::MouseButtonPress: {
+        if (mouse->button() != Qt::LeftButton)
+            return false;
+        if (watched != page) {
+            // A press on a drive is the view's own to handle
+            auto *view = qobject_cast<QAbstractItemView *>(watched->parent());
+            const QPoint onView = view ? view->viewport()->mapFromGlobal(
+                                             mouse->globalPosition().toPoint())
+                                       : QPoint();
+            if (!view || view->indexAt(onView).isValid())
+                return false;
+            view->setFocus(Qt::MouseFocusReason);
+        }
+        m_banding = true;
+        m_bandMoved = false;
+        m_bandOrigin = at;
+        // Held for the drag, since a selection moving under the pointer can
+        // cost the view the release
+        m_bandGrab = qobject_cast<QWidget *>(watched);
+        if (m_bandGrab)
+            m_bandGrab->grabMouse();
+        return true;
+    }
+
+    case QEvent::MouseMove:
+        if (!m_banding)
+            return false;
+        // A release that never arrived, with no button held any more
+        if (!(mouse->buttons() & Qt::LeftButton)) {
+            endBand();
+            return false;
+        }
+        // Under the drag distance it is still a click
+        if (!m_bandMoved
+            && (at - m_bandOrigin).manhattanLength() < QApplication::startDragDistance())
+            return true;
+        m_bandMoved = true;
+        m_band = QRect(m_bandOrigin, at).normalized();
+        m_bandLayer->setGeometry(m_band);
+        m_bandLayer->show();
+        m_bandLayer->raise();
+        selectUnderBand();
+        return true;
+
+    case QEvent::MouseButtonRelease:
+        if (!m_banding || mouse->button() != Qt::LeftButton)
+            return false;
+        endBand();
+        // A click on empty space clears the selection, as a band touching nothing does
+        if (!m_bandMoved)
+            setSelectedUrl(QUrl());
+        return true;
+
+    default:
+        return false;
+    }
+}
+
+void ComputerView::selectUnderBand()
+{
+    QUrl hit;
+    const QWidget *page = m_scroll->viewport();
+    for (const Section &section : std::as_const(m_sections)) {
+        if (!section.container->isVisible() || !section.view->isVisible())
+            continue;
+        for (int row = 0; row < section.filter->rowCount() && !hit.isValid(); ++row) {
+            const QModelIndex index = section.filter->index(row, ComputerModel::Name);
+            const QRect tile = section.view->visualRect(index);
+            const QRect inPage(section.view->viewport()->mapTo(page, tile.topLeft()),
+                               tile.size());
+            if (inPage.intersects(m_band))
+                hit = urlAt(index);
+        }
+        if (hit.isValid())
+            break;
+    }
+    setSelectedUrl(hit);
 }
 
 int ComputerView::deviceCount() const

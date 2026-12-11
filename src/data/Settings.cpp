@@ -55,6 +55,9 @@ BoolSetting s_singleClickToOpen{"SingleClickToOpen", false};
 BoolSetting s_searchFileContents{"SearchFileContents", false};
 BoolSetting s_searchSubfolders{"SearchSubfolders", true};
 BoolSetting s_notifyUnmountedDrives{"NotifyUnmountedDrives", true};
+// On by default, and not only for the tabs: with SMOD's titlebar exception
+// the strip carries Explorer's own caption buttons, so defaulting this off
+// hid those too and left the decoration's stretched stand-ins showing
 BoolSetting s_alwaysShowTabs{"AlwaysShowTabs", true};
 BoolSetting s_externalFoldersInTabs{"ExternalFoldersInTabs", false};
 BoolSetting s_showFrequentFolders{"ShowFrequentFolders", true};
@@ -301,6 +304,45 @@ void addRecentPath(const QString &path)
     while (paths.size() > kMaxRecentPaths)
         paths.removeLast();
     QSettings().setValue(key("RecentPaths"), paths);
+}
+
+QStringList recentSearches()
+{
+    return QSettings().value(key("RecentSearches")).toStringList();
+}
+
+void addRecentSearch(const QString &term)
+{
+    const QString clean = term.simplified();
+    if (clean.isEmpty())
+        return;
+
+    QStringList searches = recentSearches();
+    searches.removeAll(clean);
+    searches.prepend(clean);
+    while (searches.size() > kMaxRecentPaths)
+        searches.removeLast();
+    QSettings().setValue(key("RecentSearches"), searches);
+}
+
+QStringList libraryFolders(const QString &library)
+{
+    QSettings s;
+    s.beginGroup(QStringLiteral("Libraries"));
+    const QStringList paths = s.value(library).toStringList();
+    s.endGroup();
+    return paths;
+}
+
+void setLibraryFolders(const QString &library, const QStringList &paths)
+{
+    QSettings s;
+    s.beginGroup(QStringLiteral("Libraries"));
+    if (paths.isEmpty())
+        s.remove(library);
+    else
+        s.setValue(library, paths);
+    s.endGroup();
 }
 
 QStringList defaultFavoritesAdded()

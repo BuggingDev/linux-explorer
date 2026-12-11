@@ -1,6 +1,8 @@
 #pragma once
 
+#include <QList>
 #include <QString>
+#include <QUrl>
 
 class KFilePlacesModel;
 class QModelIndex;
@@ -20,5 +22,12 @@ QString deviceNode(const KFilePlacesModel *places, const QModelIndex &index);
 // The partition's filesystem, e.g. "NTFS" or "exFAT", or "RAW" when the
 // volume carries none the kernel recognises
 QString fileSystemType(const KFilePlacesModel *places, const QModelIndex &index);
+
+struct MountedWindowsDrive {
+    QUrl url;
+    QString name;
+};
+
+QList<MountedWindowsDrive> mountedWindowsDrives();
 
 } // namespace DriveLabel

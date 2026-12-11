@@ -13,7 +13,8 @@ class KFilePlacesModel;
 // The drive list behind the Computer view
 //
 // There is no KIO worker that can list a machine's drives, so this is a table
-// built from the devices the places model tracks, and free space is filled in
+// built from the devices the places model tracks and mounted WSL Windows
+// volumes. Free space is filled in
 // afterwards by a job per row since querying can block on a dead mount
 class ComputerModel : public QAbstractTableModel {
     Q_OBJECT

@@ -1,4 +1,5 @@
 #include "ui/control/pages/PerformancePage.h"
+#include "ui/control/Commands.h"
 #include "ui/control/IconHelper.h"
 #include "ui/control/Win7Ui.h"
 #include "data/control/Branding.h"
@@ -43,11 +44,16 @@ QString fmt1(double score)
 QList<SidebarLink> PerformancePage::sidebarLinks()
 {
     return {
-        Nav::plain("Adjust visual effects"),
-        Nav::plain("Adjust indexing options"),
-        Nav::plain("Adjust power settings"),
-        Nav::plain("Open disk cleanup"),
-        Nav::plain("Advanced tools"),
+        Nav::command("Adjust visual effects", kcm("kcm_animations")),
+        Nav::command("Adjust indexing options", kcm("kcm_baloofile")),
+        Nav::to("Adjust power settings", PageId::PowerOptions),
+        // paccache keeps the newest installs, pacman -Sc then empties the
+        // rest, pkexec asking once per step as Disk Cleanup would
+        Nav::command("Open disk cleanup",
+                     {QStringLiteral("/bin/sh"), QStringLiteral("-c"),
+                      QStringLiteral("pkexec paccache -rk1 && "
+                                     "pkexec pacman -Sc --noconfirm")}),
+        Nav::command("Advanced tools", kcm("kcm_kded")),
     };
 }
 

@@ -207,17 +207,19 @@ QList<SidebarLink> FontsPage::sidebarLinks()
 {
     return {
         Nav::command("Font settings", kcm("kcm_fonts")),
-        Nav::plain("Get more font information online"),
+        Nav::command("Get more font information online",
+                     {QStringLiteral("xdg-open"),
+                      QStringLiteral("https://wiki.archlinux.org/title/Fonts")}),
         Nav::command("Adjust ClearType text", kcm("kcm_fonts")),
-        Nav::plain("Find a character"),
-        Nav::plain("Change font size"),
+        Nav::command("Find a character", {QStringLiteral("kcharselect")}),
+        Nav::command("Change font size", kcm("kcm_fonts")),
     };
 }
 
 QList<SidebarLink> FontsPage::sidebarSeeAlso()
 {
     return {
-        Nav::plain("Text Services and Input Language"),
+        Nav::command("Text Services and Input Language", kcm("kcm_keyboard")),
         Nav::to("Personalization", PageId::Personalization),
     };
 }

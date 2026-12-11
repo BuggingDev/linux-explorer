@@ -90,15 +90,17 @@ QList<SidebarLink> NetworkSharingPage::sidebarLinks()
 {
     return {
         Nav::command("Change adapter settings", kcm("kcm_networkmanagement")),
-        Nav::plain("Change advanced sharing settings"),
+        Nav::command("Change advanced sharing settings",
+                     kcm("kcm_networkmanagement")),
     };
 }
 
 QList<SidebarLink> NetworkSharingPage::sidebarSeeAlso()
 {
     return {
-        Nav::plain("HomeGroup"),
-        Nav::plain("Internet Options"),
+        // HomeGroup has no Linux equivalent and is left out rather than
+        // pointing at nothing
+        Nav::command("Internet Options", kcm("kcm_proxy")),
         Nav::to("Linux Firewall", PageId::Firewall),
     };
 }

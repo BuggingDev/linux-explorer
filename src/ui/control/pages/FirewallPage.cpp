@@ -84,13 +84,14 @@ FirewallPage::FwInfo FirewallPage::gatherInfo()
 // Sidebar
 QList<SidebarLink> FirewallPage::sidebarLinks()
 {
+    // The page itself is the status display, so the links that remain open
+    // the terminal where ufw actually changes, or the sharing center
     return {
-        Nav::plain("Allow a program or feature through Linux Firewall"),
-        Nav::plain("Change notification settings"),
-        Nav::plain("Turn Linux Firewall on or off"),
-        Nav::plain("Restore defaults"),
-        Nav::plain("Advanced settings"),
-        Nav::plain("Troubleshoot my network"),
+        Nav::command("Allow a program or feature through Linux Firewall",
+                     {QStringLiteral("konsole"), QStringLiteral("-e"),
+                      QStringLiteral("pkexec"), QStringLiteral("ufw"),
+                      QStringLiteral("status"), QStringLiteral("verbose")}),
+        Nav::to("Troubleshoot my network", PageId::NetworkSharing),
     };
 }
 

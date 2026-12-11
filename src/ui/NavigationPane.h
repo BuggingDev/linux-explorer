@@ -72,9 +72,7 @@ private:
     // be ignored rather than clearing the tree and rescanning every open branch
     QStringList placesSignature() const;
 
-    QTreeWidgetItem *addGroup(const QString &title,
-                              std::initializer_list<const char *> iconNames,
-                              const QUrl &url = QUrl());
+    QTreeWidgetItem *addGroup(const QString &title, const QUrl &url = QUrl());
     void addEntry(QTreeWidgetItem *group, const QModelIndex &placeIndex);
 
     // A folder with no bookmark behind it, such as a library the places model
@@ -112,6 +110,10 @@ private:
     QTreeWidgetItem *highlightTarget() const;
 
     void showContextMenu(const QPoint &pos);
+
+    // The library dialog behind a Libraries row: the folders the library
+    // includes, the primary one first and not removable from here
+    void showLibraryProperties(const QString &libraryId, const QString &primaryDir);
     QTreeWidgetItem *itemForUrl(const QUrl &url) const;
     QUrl urlForItem(QTreeWidgetItem *item) const;
 

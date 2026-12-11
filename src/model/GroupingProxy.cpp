@@ -138,8 +138,14 @@ QString GroupingProxy::groupTitleFor(int sourceRow, int *rank) const
         return tr("Gigantic (> 128 MB)");
     }
 
+    case DirectoryModel::CreationTime:
+    case DirectoryModel::AccessTime:
     case DirectoryModel::ModifiedTime: {
-        const QDateTime when = item.time(KFileItem::ModificationTime);
+        const KFileItem::FileTimes which =
+            m_groupColumn == DirectoryModel::CreationTime ? KFileItem::CreationTime
+            : m_groupColumn == DirectoryModel::AccessTime ? KFileItem::AccessTime
+                                                          : KFileItem::ModificationTime;
+        const QDateTime when = item.time(which);
         if (!when.isValid()) {
             *rank = 100;
             return tr("Unspecified");

@@ -248,9 +248,12 @@ QList<SidebarLink> SystemPage::sidebarLinks()
 {
     return {
         Nav::command("Device Manager", kDeviceManagerCmd),
-        Nav::plain("Remote settings"),
-        Nav::plain("System protection"),
-        Nav::plain("Advanced system settings"),
+        Nav::command("Remote settings", kcm("kcm_krdpserver")),
+        // Snapshots are restored from a file's Properties, Previous Versions
+        Nav::command("System protection",
+                     {QStringLiteral("xdg-open"),
+                      QStringLiteral("https://wiki.archlinux.org/title/Snapper")}),
+        Nav::command("Advanced system settings", kcm("kcm_autostart")),
     };
 }
 

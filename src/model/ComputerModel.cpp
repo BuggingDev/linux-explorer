@@ -114,9 +114,38 @@ void ComputerModel::rebuild()
             device.type = tr("Local Disk");
         }
         device.optical = solid.is<Solid::OpticalDisc>();
-        if (device.optical)
+        if (device.optical) {
             device.type = tr("CD Drive");
+            device.icon = QIcon::fromTheme(QStringLiteral("drive-optical"));
+        } else if (device.category == HardDiskDrives) {
+            // One artwork for every hard disk, the system drive carrying
+            // Win7's flagged variant; the places icon each device arrived
+            // with differed per Solid type and left the page a mix of grey
+            // slabs and emblems
+            device.icon = QIcon::fromTheme(
+                url.toLocalFile() == QLatin1String("/")
+                    ? QStringLiteral("drive-harddisk-system")
+                    : QStringLiteral("drive-harddisk"));
+        }
+        devices.append(device);
+    }
 
+    for (const auto &drive : DriveLabel::mountedWindowsDrives()) {
+        const auto matches = [&drive](const Device &device) {
+            return device.url.matches(drive.url, QUrl::StripTrailingSlash);
+        };
+        if (std::any_of(devices.cbegin(), devices.cend(), matches))
+            continue;
+
+        Device device;
+        device.name = drive.name;
+        device.type = tr("Local Disk");
+        device.icon = QIcon::fromTheme(QStringLiteral("drive-harddisk"));
+        device.url = drive.url;
+        devices.append(device);
+    }
+
+    for (Device &device : devices) {
         // Any data change rebuilds the whole list, so starting each size from
         // scratch would drop the page back to an unknown figure every time
         for (const Device &existing : std::as_const(m_devices)) {
@@ -127,8 +156,6 @@ void ComputerModel::rebuild()
                 break;
             }
         }
-
-        devices.append(device);
     }
 
     applySort(devices);

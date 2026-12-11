@@ -1,4 +1,5 @@
 #include "FileProgressDialog.h"
+#include "Win7Format.h"
 #include "aero/buttons.h"
 #include "aero/palette.h"
 #include "aero/text.h"
@@ -288,9 +289,9 @@ void FileProgressDialog::refreshHeading()
             what = tr("%1 items").arg(m_totalItems);
 
         if (m_totalBytes > 0)
-            what = tr("%1 (%2)").arg(what, KIO::convertSize(m_totalBytes));
+            what = tr("%1 (%2)").arg(what, Win7Format::byteSize(m_totalBytes));
     } else if (m_totalBytes > 0) {
-        what = KIO::convertSize(m_totalBytes);
+        what = Win7Format::byteSize(m_totalBytes);
     }
 
     QString heading = action;
@@ -353,7 +354,7 @@ void FileProgressDialog::refreshDetails()
             remaining = tr("%1 items").arg(itemsLeft);
 
         if (bytesLeft) {
-            const QString size = KIO::convertSize(m_totalBytes - m_processedBytes);
+            const QString size = Win7Format::byteSize(m_totalBytes - m_processedBytes);
             remaining = tr("%1 (%2)").arg(remaining, size);
         }
         m_detailRemainingItems->setText(remaining);
@@ -362,7 +363,7 @@ void FileProgressDialog::refreshDetails()
     }
 
     if (m_speed > 0)
-        m_detailSpeed->setText(tr("%1/second").arg(KIO::convertSize(m_speed)));
+        m_detailSpeed->setText(tr("%1/second").arg(Win7Format::byteSize(m_speed)));
     else
         m_detailSpeed->clear();
 }

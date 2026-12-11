@@ -155,9 +155,9 @@ Pixel sizes were measured on the 96 DPI Windows 7 screenshots listed under
 
 ## Tabs
 
-Windows 7 has no Explorer tabs, but Windows 11 does. The tab row sits on the glass
-under the address bar, where Internet Explorer 8 and the Windows 7 tab add-ons put
-theirs. The selected tab joins the command bar below it.
+The tab row sits on the glass above the address bar. With the SMOD decoration,
+a window-class exception matching `(^| )explorer$` can hide the title bar and
+inner border. Explorer then places the window buttons beside the tabs.
 
 - Ctrl+T opens a new tab on the Computer page and switches to it [TR][W11IO].
 - Ctrl+W or Ctrl+F4 closes the tab [TR][SOK]. Closing the last tab closes the
@@ -171,11 +171,34 @@ theirs. The selected tab joins the command bar below it.
   switch to the new tab [TC4437649][SOK][GR]. Holding Shift while
   middle-clicking opens the tab in front, as in browsers.
 - Middle-clicking a tab closes it. Tabs can be dragged to reorder them [GR].
-- Dragging a tab off the row moves it to a new window. The window comes up under
-  the pointer, holding the tab where it was held, and follows the pointer until
-  the button is let go. Dropped on another Explorer window's tab row, the tab
-  joins that window at the marked place. Dragging a window's only tab moves the
-  whole window, and dropping it on another window's row joins the two.
+- Dragging a tab along the row reorders it where it lies, without it ever
+  coming away. Dragging it out of the row in any direction — up, down or
+  past either end — tears it off at once, open tab or not: only the tab
+  travels, a picture of the
+  tab itself — icon, name and close cross — under the pointer, as a
+  browser tab does, and no window is made for it on the way; its state
+  rides in the drag. Dropped on another window's tab row it joins that
+  window at the marked place, ghost tab and all; dropped back on its own
+  row it lands where it was released; dropped anywhere else it opens
+  there as a window of its own, at the place it was let go with the
+  grabbed point of the tab back under the pointer (set before mapping
+  on X11; on Wayland, where clients cannot place themselves and a
+  drag's own cursor position is only relative to the window it started
+  from — and stops following once the pointer leaves that window — the
+  pointer's global place and the window's own corner are asked of KWin
+  by script, before the drag and a moment after the button comes up,
+  and the new window is moved there by a KWin script just after it
+  maps); Esc during the drag puts it back where it was taken from.
+  (Dropping it on a window's body does nothing, as in Windows 11: the row
+  is the target.) A window's only tab travels the same way when pulled
+  out of the row — its window closes behind it as the tab picture travels,
+  and dropping it back over that window brings the window back. Dragged
+  sideways it has nowhere to reorder to and stays put; the window is
+  moved by its glass and grips instead.
+- Middle-dragging a grip moves the window: the tab strip's empty glass and
+  the navigation and command bars' empty ground answer a middle press with
+  a window move, as a title bar would, while buttons and fields on those
+  bars keep their own middle click.
   - Under Wayland a window cannot place itself. The drag carries the window
     (xdg-toplevel-drag), through the drag data Qt reads for QMainWindow's
     dock widgets. KWin places a window carried this way by its frame,
@@ -186,6 +209,16 @@ theirs. The selected tab joins the command bar below it.
     manager's move.
 - The tab menu has New tab, Duplicate tab, Move tab to new window, Close tab,
   Close other tabs, Close tabs to the right and Reopen closed tab.
+- Merging two windows takes no drag either: a tab's menu has Move tab to
+  another window, listing each open window by its folder, and the empty
+  part of the strip's menu has Merge another window into this one. Both
+  keep each tab's history, selection and scroll, and bring the moved tab
+  forward in the window it lands in. A tab dragged over another window
+  raises it after a short rest, the strip shows a translucent tab wearing
+  the dragged tab's own name where it would land, breathing gently, and
+  letting go on the tab row puts the tabs at the marked place. A merge
+  that lands flashes its new tabs, so the result is seen rather than
+  inferred; it makes no sound.
 - Double-clicking the empty part of the row opens a new tab, as in Internet
   Explorer.
 - Files dragged onto a tab switch to it after a moment. Dropped on a tab, they
@@ -251,6 +284,82 @@ only under X11, Wayland not letting a window place itself.
   Dolphin is installed too.
 - A running Explorer that finds the name held, for example by Dolphin's
   `--daemon`, takes it over as soon as that program quits.
+
+## Search filters and the index
+
+The search box accepts Win7's filter words anywhere in the text, matched
+against the listing either as you type or over the search results:
+
+- `kind:image`, `kind:audio`, `kind:video`, `kind:document`, `kind:folder`
+- `ext:pdf` (the dot is optional)
+- `size:>10MB`, `size:<1KB`, `size:=100MB` (KB/MB/GB/TB are binary, as everywhere here)
+- `date:today`, `date:yesterday`, `date:week`, `date:month`, `date:year`, `date:14d`
+
+The remaining words are the term the worker searches for. Searches are
+remembered and offered by the search box's completer. With Folder Options'
+contents search on and Baloo installed, the search goes to the Baloo index
+(`baloosearch:///?query=...`, verified against the worker) instead of
+walking the tree file by file; the folder scope is narrowed back over the
+indexed results. Without Baloo it falls back to the filenamesearch worker
+reading contents itself, as before.
+
+## Date created and Date accessed columns
+
+KDirModel stops at seven columns, so the two extra date columns are
+synthesised by a pass-through proxy below the column proxy, answering from
+each item's times. They join the header menu, the Sort by menu and Group
+by like the other columns, and the infotip lists all three dates.
+
+## Properties: Details, Customize, Security, Previous Versions
+
+Four tabs past Win7's General, each with its Linux meaning:
+
+- **Details** — KFileMetaData's extractors: image dimensions and camera
+  data, media title/artist/album/duration/bit rate, document page and
+  word counts. Read on a worker thread; without KFileMetaData the tab
+  shows the image size alone and says so.
+- **Customize** (folders) — a template (General, Documents, Music,
+  Pictures, Videos) that sets the folder's remembered view mode, and the
+  folder's own icon, written to its `.directory` `Icon=` key and honoured
+  by Explorer itself.
+- **Security** — the access list as `getfacl` prints it, read-only.
+- **Previous Versions** — snapper snapshots of the item from every snapper
+  config, restored over the current version through KIO. Without snapper
+  the tab says there are none to show.
+
+## Disk usage
+
+Disk usage on a folder's background menu, a single folder, or a drive in
+Computer opens a scan of the whole subtree: every folder with its total,
+every file where it lives, biggest first, each row's share drawn as the
+capacity bar. The walk runs off the UI thread and stops when the dialog
+closes; double-clicking an entry opens it.
+
+## Git badges
+
+In a git repository, changed files carry a dot on their icon — orange for
+working-tree changes, green for staged, hollow grey for untracked — and a
+folder badges when anything under it has changed. The state comes from
+`git status --porcelain` for the folder being listed; without git or a
+repository, nothing shows.
+
+## Libraries with included folders
+
+A library is no longer only its XDG folder. Include a folder... on a
+library's right-click menu, or Library properties..., adds folders that
+then sit under the library in the navigation pane, the XDG folder first
+and fixed as the default save location. The inclusions are kept in
+Settings under Libraries, keyed by library id.
+
+## Control Panel links all land somewhere
+
+The sidebar links that used to be drawn but did nothing now open the real
+thing: update settings, indexing options (Baloo), power and screen-lock
+settings (Power Devil), remote desktop (KRDP), firewall rules in a
+terminal (ufw), disk cleanup (paccache and the package cache), font and
+keyboard settings, proxy settings, and snapshot restore from a file's
+Previous Versions. Links with no Linux equivalent at all (HomeGroup,
+Parental Controls) were removed rather than left pointing at nothing.
 
 ## Sources
 

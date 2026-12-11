@@ -1,5 +1,6 @@
 #include "ui/control/pages/LinuxUpdatePage.h"
 #include "MessageBoxes.h"
+#include "ui/control/Commands.h"
 #include "ui/control/IconHelper.h"
 #include "ui/control/Win7Ui.h"
 #include "data/control/Branding.h"
@@ -57,11 +58,14 @@ QList<SidebarLink> LinuxUpdatePage::sidebarLinks()
     // "Check for updates" is handled specially by MainWindow (it triggers this
     // page's own refresh rather than navigating away), so it carries no target
     return {
+        // Handled by the view itself, see m_checkUpdatesLabel
         Nav::plain("Check for updates"),
-        Nav::plain("Change settings"),
-        Nav::plain("View update history"),
-        Nav::plain("Restore hidden updates"),
-        Nav::plain("Updates: frequently asked questions"),
+        Nav::command("Change settings", kcm("kcm_updates")),
+        Nav::to("View update history", PageId::InstalledUpdates),
+        Nav::to("Restore hidden updates", PageId::InstalledUpdates),
+        Nav::command("Updates: frequently asked questions",
+                     {QStringLiteral("xdg-open"),
+                      QStringLiteral("https://wiki.archlinux.org/title/Pacman")}),
     };
 }
 

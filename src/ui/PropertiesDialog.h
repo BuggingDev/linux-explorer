@@ -6,10 +6,13 @@
 #include <KFileItem>
 #include <KService>
 
+class QComboBox;
 class QCheckBox;
 class QGridLayout;
 class QLabel;
 class QLineEdit;
+class QListWidget;
+class QPlainTextEdit;
 class QPushButton;
 class QTimer;
 
@@ -28,6 +31,14 @@ public:
 
 private:
     QWidget *buildGeneralTab();
+    QWidget *buildDetailsTab();
+    QWidget *buildCustomizeTab();
+    QWidget *buildSecurityTab();
+    QWidget *buildPreviousVersionsTab();
+
+    // The Customize tab's folder template and icon, written on Apply;
+    // returns false (with the reason shown) when the folder refuses them
+    bool applyCustomize();
 
     // The icon and the name box above the first line
     QWidget *buildHeader();
@@ -86,4 +97,20 @@ private:
     // so the destructor can tell whether there is still a job to stop
     QPointer<KIO::DirectorySizeJob> m_sizeJob;
     QTimer *m_countTimer = nullptr;
+
+    // The Customize tab, folders only; both null for a file
+    QComboBox *m_templateCombo = nullptr;
+    QComboBox *m_iconCombo = nullptr;
+    QLabel *m_iconPreview = nullptr;
+
+    // The Details tab's rows, filled in as the extractor answers
+    QGridLayout *m_detailsGrid = nullptr;
+    QLabel *m_detailsStatus = nullptr;
+
+    // The Security tab's access list, as getfacl prints it
+    QPlainTextEdit *m_securityText = nullptr;
+
+    // The Previous Versions tab: each row's path rides in its UserRole
+    QListWidget *m_versionsList = nullptr;
+    QPushButton *m_restoreVersion = nullptr;
 };

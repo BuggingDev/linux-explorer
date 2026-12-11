@@ -1,6 +1,7 @@
 #include "DirectoryModel.h"
 #include "Branding.h"
 #include "Settings.h"
+#include "Win7Format.h"
 #include "aero/palette.h"
 
 #include <KDirLister>
@@ -17,6 +18,7 @@
 #include <QClipboard>
 #include <QColor>
 #include <QDateTime>
+#include <QFile>
 #include <QFileInfo>
 #include <QDir>
 #include <QIcon>
@@ -25,7 +27,9 @@
 #include <QMimeDatabase>
 #include <QPainter>
 #include <QPixmap>
+#include <QProcess>
 #include <QSet>
+#include <QTextStream>
 
 namespace {
 
@@ -58,12 +62,192 @@ QString formatTimestamp(const QDateTime &when)
     if (!when.isValid())
         return {};
     const QLocale locale = QLocale::system();
-    return locale.toString(when.date(), QLocale::ShortFormat)
+    // The short format writes the year with two digits, where Win7 writes
+    // all four; widen whichever the locale's short form uses
+    QString dateFormat = locale.dateFormat(QLocale::ShortFormat);
+    if (!dateFormat.contains(QStringLiteral("yyyy")))
+        dateFormat.replace(QStringLiteral("yy"), QStringLiteral("yyyy"));
+    return locale.toString(when.date(), dateFormat)
          + QLatin1Char(' ')
          + locale.toString(when.time(), QLocale::ShortFormat);
 }
 
+// git quotes paths with anything unusual in them, C-style, octal escapes
+// and all; unquoted paths pass through untouched
+QString unquoteGitPath(QString path)
+{
+    if (!path.startsWith(QLatin1Char('"')))
+        return path;
+    QByteArray bytes;
+    for (int i = 1; i + 1 < path.length(); ++i) {
+        const QChar c = path.at(i);
+        if (c == QLatin1Char('"'))
+            break;
+        if (c != QLatin1Char('\\')) {
+            bytes += c.toLatin1();
+            continue;
+        }
+        if (++i >= path.length())
+            break;
+        const QChar escaped = path.at(i);
+        if (escaped.isDigit()) {
+            int value = escaped.digitValue();
+            for (int digit = 0; digit < 2 && i + 1 < path.length()
+                 && path.at(i + 1).isDigit(); ++digit)
+                value = value * 8 + path.at(++i).digitValue();
+            bytes += char(value);
+        } else if (escaped == QLatin1Char('n')) {
+            bytes += '\n';
+        } else if (escaped == QLatin1Char('t')) {
+            bytes += '\t';
+        } else {
+            bytes += escaped.toLatin1();
+        }
+    }
+    return QString::fromUtf8(bytes);
+}
+
 } // namespace
+
+// KDirModel stops at seven columns, and Date created / Date accessed are
+// not among them. This pass between it and the column proxy presents those
+// two extra columns (7 and 8, always, the proxy above deciding which show),
+// answering their sort values from the items' times; every other column is
+// the source's own, forwarded unchanged. The listing is flat, so parents
+// are always the invalid index and row signals forward one to one
+class VirtualColumnsProxy : public QAbstractProxyModel {
+public:
+    explicit VirtualColumnsProxy(QObject *parent = nullptr)
+        : QAbstractProxyModel(parent)
+    {
+    }
+
+    void setSourceModel(QAbstractItemModel *source) override
+    {
+        QAbstractProxyModel::setSourceModel(source);
+        if (!source)
+            return;
+
+        connect(source, &QAbstractItemModel::rowsAboutToBeInserted, this,
+                [this](const QModelIndex &, int first, int last) {
+                    beginInsertRows(QModelIndex(), first, last);
+                });
+        connect(source, &QAbstractItemModel::rowsInserted, this,
+                [this] { endInsertRows(); });
+        connect(source, &QAbstractItemModel::rowsAboutToBeRemoved, this,
+                [this](const QModelIndex &, int first, int last) {
+                    beginRemoveRows(QModelIndex(), first, last);
+                });
+        connect(source, &QAbstractItemModel::rowsRemoved, this,
+                [this] { endRemoveRows(); });
+        connect(source, &QAbstractItemModel::modelAboutToBeReset, this,
+                [this] { beginResetModel(); });
+        connect(source, &QAbstractItemModel::modelReset, this,
+                [this] { endResetModel(); });
+    }
+
+    int rowCount(const QModelIndex &parent = QModelIndex()) const override
+    {
+        if (parent.isValid() || !sourceModel())
+            return 0;
+        return sourceModel()->rowCount(QModelIndex());
+    }
+
+    int columnCount(const QModelIndex &parent = QModelIndex()) const override
+    {
+        if (parent.isValid() || !sourceModel())
+            return 0;
+        return sourceModel()->columnCount(QModelIndex()) + 2;
+    }
+
+    QModelIndex index(int row, int column, const QModelIndex &parent) const override
+    {
+        if (parent.isValid() || row < 0 || column < 0
+            || column >= columnCount() || row >= rowCount())
+            return {};
+        const QModelIndex source = sourceModel()->index(row, DirectoryModel::Name);
+        if (!source.isValid())
+            return {};
+        return createIndex(row, column, source.internalPointer());
+    }
+
+    QModelIndex parent(const QModelIndex &) const override { return {}; }
+
+    QModelIndex mapToSource(const QModelIndex &proxyIndex) const override
+    {
+        if (!proxyIndex.isValid() || !sourceModel())
+            return {};
+        const int real = sourceModel()->columnCount(QModelIndex());
+        return sourceModel()->index(proxyIndex.row(),
+                                    qMin(proxyIndex.column(), real - 1));
+    }
+
+    QModelIndex mapFromSource(const QModelIndex &sourceIndex) const override
+    {
+        if (!sourceIndex.isValid())
+            return {};
+        return createIndex(sourceIndex.row(), sourceIndex.column(),
+                           sourceIndex.internalPointer());
+    }
+
+    QVariant data(const QModelIndex &index, int role) const override
+    {
+        if (!index.isValid() || !sourceModel())
+            return {};
+        const int real = sourceModel()->columnCount(QModelIndex());
+        if (index.column() < real)
+            return sourceModel()->data(mapToSource(index), role);
+        if (role != Qt::DisplayRole)
+            return {};
+
+        const KFileItem item = itemForWrapperIndex(index);
+        if (item.isNull())
+            return {};
+        return index.column() == DirectoryModel::CreationTime
+            ? QVariant(item.time(KFileItem::CreationTime))
+            : QVariant(item.time(KFileItem::AccessTime));
+    }
+
+    QVariant headerData(int section, Qt::Orientation orientation, int role) const override
+    {
+        if (orientation == Qt::Horizontal && role == Qt::DisplayRole) {
+            // KDirModel calls this one just "Date"; Win7's header names the
+            // whole thing, as its column menu here already did
+            if (section == DirectoryModel::ModifiedTime)
+                return tr("Date modified");
+            if (section == DirectoryModel::CreationTime)
+                return tr("Date created");
+            if (section == DirectoryModel::AccessTime)
+                return tr("Date accessed");
+        }
+        if (sourceModel() && section < sourceModel()->columnCount(QModelIndex()))
+            return sourceModel()->headerData(section, orientation, role);
+        return QAbstractProxyModel::headerData(section, orientation, role);
+    }
+
+    Qt::ItemFlags flags(const QModelIndex &index) const override
+    {
+        if (!index.isValid() || !sourceModel())
+            return Qt::NoItemFlags;
+        return sourceModel()->flags(mapToSource(index));
+    }
+
+    // The item behind a wrapper index, whose column may be a virtual one
+    KFileItem itemForWrapperIndex(const QModelIndex &index) const
+    {
+        auto *dirModel = qobject_cast<KDirModel *>(sourceModel());
+        if (!dirModel || !index.isValid())
+            return {};
+        return dirModel->itemForIndex(dirModel->index(index.row(),
+                                                      DirectoryModel::Name));
+    }
+
+private:
+    int realColumnCount() const
+    {
+        return sourceModel() ? sourceModel()->columnCount(QModelIndex()) : 0;
+    }
+};
 
 // Win7 prints the name in black and every other column in grey, done on the
 // model rather than a delegate, which would owe the whole item's painting in
@@ -80,9 +264,11 @@ public:
         m_nonEmptyFolderIcon.addFile(QStringLiteral(":/win7-icons/non-empty-folder-256.png"), QSize(256, 256));
 
         // Opening a folder or refreshing one resets the model, which is when
-        // the folders shown may have gained or lost what is in them
+        // the folders shown may have gained or lost what is in them, or had
+        // a .directory icon written into them
         connect(this, &QAbstractItemModel::modelReset, this, [this] {
             m_folderHasContents.clear();
+            m_customIcons.clear();
         });
 
         // From the clipboard rather than our own cut, since another file
@@ -110,6 +296,34 @@ public:
         endResetModel();
     }
 
+    // The changed files of the current folder's repository, by absolute
+    // path: 1 changed in the working tree, 2 staged, 3 untracked. A folder
+    // holding changes anywhere under it badges as changed too
+    void setGitChanges(const QString &root, const QHash<QString, int> &states)
+    {
+        m_gitStates = states;
+        m_gitDirtyDirs.clear();
+        const QString cleanRoot = QDir::cleanPath(root);
+        for (auto it = states.cbegin(); it != states.cend(); ++it) {
+            QString parent = QFileInfo(it.key()).absolutePath();
+            while (!parent.isEmpty()) {
+                m_gitDirtyDirs.insert(QDir::cleanPath(parent));
+                if (QDir::cleanPath(parent) == cleanRoot)
+                    break;
+                const QString up = QFileInfo(parent).absolutePath();
+                if (up == parent)
+                    break;
+                parent = up;
+            }
+        }
+
+        if (rowCount() > 0) {
+            const QModelIndex topLeft = index(0, 0);
+            const QModelIndex bottomRight = index(rowCount() - 1, columnCount() - 1);
+            Q_EMIT dataChanged(topLeft, bottomRight, {Qt::DecorationRole});
+        }
+    }
+
     // Renumbered in source order, which the column lookup relies on
     bool filterAcceptsColumn(int sourceColumn, const QModelIndex &) const override
     {
@@ -122,7 +336,20 @@ public:
     {
         if (isHiddenSystemFolder(sourceRow, sourceParent))
             return false;
+        if (m_itemFilter) {
+            const QModelIndex sourceIndex =
+                sourceModel()->index(sourceRow, DirectoryModel::Name, sourceParent);
+            const KFileItem item = fileItem(sourceIndex);
+            if (item.isNull() || !m_itemFilter(item))
+                return false;
+        }
         return KDirSortFilterProxyModel::filterAcceptsRow(sourceRow, sourceParent);
+    }
+
+    void setItemFilter(std::function<bool(const KFileItem &)> filter)
+    {
+        m_itemFilter = std::move(filter);
+        invalidate();
     }
 
     // Folders go before files here, since the base class does that inside
@@ -177,20 +404,27 @@ public:
                 || Branding::isSystemFolder(item.url().toLocalFile());
             const bool faded = cut || ghosted;
             const bool showsContents = hasContents(item);
+            // A folder's own .directory icon, as Customize sets it, wins over
+            // the contents swap below
+            const QString customIcon = customIconName(item);
+            const int gitState = gitStateFor(item);
 
-            if (faded || showsContents) {
+            if (faded || showsContents || !customIcon.isEmpty() || gitState != 0) {
                 // The model's own icon unless the folder swaps it, so the
                 // emblems it carries, a link's arrow among them, survive
-                QIcon icon = m_nonEmptyFolderIcon;
-                if (!showsContents) {
-                    const QVariant base = KDirSortFilterProxyModel::data(index, role);
-                    icon = qvariant_cast<QIcon>(base);
-                }
+                const QVariant base = KDirSortFilterProxyModel::data(index, role);
+                QIcon icon = qvariant_cast<QIcon>(base);
+                if (!customIcon.isEmpty())
+                    icon = QIcon::fromTheme(customIcon, icon);
+                else if (showsContents)
+                    icon = m_nonEmptyFolderIcon;
 
                 if (!icon.isNull() && faded) {
                     const qreal opacity = cut ? kCutIconOpacity : kHiddenIconOpacity;
-                    return fadedIcon(icon, opacity, cut);
+                    icon = fadedIcon(icon, opacity, cut);
                 }
+                if (!icon.isNull() && gitState != 0)
+                    icon = badgedIcon(icon, gitState);
                 if (!icon.isNull())
                     return icon;
             }
@@ -201,12 +435,21 @@ public:
             case DirectoryModel::ModifiedTime:
                 return formatTimestamp(item.time(KFileItem::ModificationTime));
 
+            case DirectoryModel::CreationTime:
+                return formatTimestamp(item.time(KFileItem::CreationTime));
+
+            case DirectoryModel::AccessTime:
+                return formatTimestamp(item.time(KFileItem::AccessTime));
+
             // Blank for folders, as in Win7, since the model reports only the
-            // directory's own size and the real figure needs a tree walk
+            // directory's own size and the real figure needs a tree walk.
+            // Written as Win7 writes it ("1.30 MB"), not KIO's MiB, the same
+            // words the Computer page and details pane already use; sorting
+            // reads the source's own value and is untouched
             case DirectoryModel::Size:
                 if (item.isDir())
                     return QString();
-                break;
+                return Win7Format::byteSize(item.size());
 
             // Only the displayed string changes, the item's location being
             // left untouched
@@ -226,12 +469,25 @@ public:
     }
 
 private:
+    // The KDirModel under the virtual columns proxy, for the lister checks
+    KDirModel *dirModel() const
+    {
+        QAbstractItemModel *model = sourceModel();
+        // dynamic_cast rather than qobject_cast: the class lives in this
+        // file, with no moc header of its own
+        if (auto *virtualModel = dynamic_cast<VirtualColumnsProxy *>(model))
+            model = virtualModel->sourceModel();
+        return qobject_cast<KDirModel *>(model);
+    }
+
     KFileItem fileItem(const QModelIndex &sourceIndex) const
     {
-        auto *dirModel = qobject_cast<KDirModel *>(sourceModel());
-        if (!dirModel || !sourceIndex.isValid())
+        if (!sourceIndex.isValid())
             return KFileItem();
-        return dirModel->itemForIndex(sourceIndex);
+        if (auto *virtualModel = dynamic_cast<VirtualColumnsProxy *>(sourceModel()))
+            return virtualModel->itemForWrapperIndex(sourceIndex);
+        auto *model = dirModel();
+        return model ? model->itemForIndex(sourceIndex) : KFileItem();
     }
 
     bool isHiddenSystemFolder(int sourceRow, const QModelIndex &sourceParent) const
@@ -239,13 +495,13 @@ private:
         if (!Branding::windowsFriendlyMode())
             return false;
 
-        auto *dirModel = qobject_cast<KDirModel *>(sourceModel());
-        if (!dirModel || dirModel->dirLister()->showHiddenFiles())
+        KDirModel *model = dirModel();
+        if (!model || model->dirLister()->showHiddenFiles())
             return false;
 
         const QModelIndex sourceIndex =
-            dirModel->index(sourceRow, KDirModel::Name, sourceParent);
-        const KFileItem item = dirModel->itemForIndex(sourceIndex);
+            sourceModel()->index(sourceRow, KDirModel::Name, sourceParent);
+        const KFileItem item = fileItem(sourceIndex);
         if (item.isNull())
             return false;
 
@@ -289,8 +545,14 @@ private:
         const QString when = formatTimestamp(item.time(KFileItem::ModificationTime));
         if (!when.isEmpty())
             lines << QStringLiteral("Date modified: %1").arg(when);
+        const QString created = formatTimestamp(item.time(KFileItem::CreationTime));
+        if (!created.isEmpty())
+            lines << QStringLiteral("Date created: %1").arg(created);
+        const QString accessed = formatTimestamp(item.time(KFileItem::AccessTime));
+        if (!accessed.isEmpty())
+            lines << QStringLiteral("Date accessed: %1").arg(accessed);
         if (!item.isDir())
-            lines << QStringLiteral("Size: %1").arg(KIO::convertSize(item.size()));
+            lines << QStringLiteral("Size: %1").arg(Win7Format::byteSize(item.size()));
         return lines.join(QLatin1Char('\n'));
     }
 
@@ -317,6 +579,37 @@ private:
             const QModelIndex bottomRight = index(rowCount() - 1, columnCount() - 1);
             Q_EMIT dataChanged(topLeft, bottomRight, {Qt::DecorationRole});
         }
+    }
+
+    // The Icon= of a folder's .directory, which Properties' Customize tab
+    // writes and KDE desktops honour; empty for folders that never asked
+    // for one. Asked once per folder for the same reason hasContents caches
+    QString customIconName(const KFileItem &item) const
+    {
+        if (!item.isDir() || item.isLink() || !item.url().isLocalFile() || item.isSlow())
+            return {};
+
+        const QUrl url = item.url();
+        const auto cached = m_customIcons.constFind(url);
+        if (cached != m_customIcons.constEnd())
+            return cached.value();
+
+        QString icon;
+        QFile file(QDir(item.localPath()).filePath(QStringLiteral(".directory")));
+        if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            bool inEntry = false;
+            QTextStream stream(&file);
+            while (!stream.atEnd() && icon.isEmpty()) {
+                const QString line = stream.readLine().trimmed();
+                if (line.startsWith(QLatin1Char('[')))
+                    inEntry = line.compare(QLatin1String("[Desktop Entry]"),
+                                           Qt::CaseInsensitive) == 0;
+                else if (inEntry && line.startsWith(QLatin1String("Icon=")))
+                    icon = line.mid(5).trimmed();
+            }
+        }
+        m_customIcons.insert(url, icon);
+        return icon;
     }
 
     // Win7 draws a folder with something in it as a folder with papers inside
@@ -353,6 +646,62 @@ private:
         const bool hasAny = !folder.isEmpty(QDir::AllEntries | QDir::NoDotAndDotDot);
         m_folderHasContents.insert(url, hasAny);
         return hasAny;
+    }
+
+    // 1 changed, 2 staged, 3 untracked, 0 clean; a folder badges 1 when
+    // anything under it has changed
+    int gitStateFor(const KFileItem &item) const
+    {
+        if (m_gitStates.isEmpty() || !item.url().isLocalFile())
+            return 0;
+        const QString path = QDir::cleanPath(item.localPath());
+        if (item.isDir())
+            return m_gitDirtyDirs.contains(path) ? 1 : 0;
+        return m_gitStates.value(path, 0);
+    }
+
+    // The icon with a small status dot at its lower right: orange for a
+    // working-tree change, green for staged, hollow grey for untracked.
+    // Cached per source icon and state, like fadedIcon below
+    QIcon badgedIcon(const QIcon &source, int state) const
+    {
+        const QString key = QStringLiteral("git:%1:%2").arg(state).arg(source.cacheKey());
+        const auto cached = m_badgedIcons.constFind(key);
+        if (cached != m_badgedIcons.constEnd())
+            return cached.value();
+
+        QColor fill;
+        if (state == 2)
+            fill = QColor(0x3D, 0xA3, 0x3D);
+        else if (state == 3)
+            fill = QColor(0xFF, 0xFF, 0xFF);
+        else
+            fill = QColor(0xE8, 0x9C, 0x2E);
+
+        QIcon badged;
+        for (int size : {16, 22, 24, 32, 48, 64, 96, 128, 256}) {
+            const QPixmap original = source.pixmap(size, size);
+            if (original.isNull())
+                continue;
+
+            QPixmap pixmap = original;
+            QPainter painter(&pixmap);
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            const int diameter = qMax(7, size / 3);
+            const QRect dot(pixmap.width() - diameter - 1,
+                            pixmap.height() - diameter - 1, diameter, diameter);
+            painter.setPen(QPen(QColor(0xFF, 0xFF, 0xFF), 1));
+            painter.setBrush(fill);
+            painter.drawEllipse(dot);
+            painter.end();
+
+            badged.addPixmap(pixmap);
+        }
+
+        if (m_badgedIcons.size() >= kMaxFadedIcons)
+            m_badgedIcons.clear();
+        m_badgedIcons.insert(key, badged);
+        return badged;
     }
 
     // The cache is a requirement rather than an optimisation, this running for
@@ -397,18 +746,25 @@ private:
     }
 
     QList<int> m_columns;
+    std::function<bool(const KFileItem &)> m_itemFilter;
     QSet<QUrl> m_cutUrls;
     mutable QHash<QString, QIcon> m_fadedIcons;
     QIcon m_nonEmptyFolderIcon;
     mutable QHash<QUrl, bool> m_folderHasContents;
+    mutable QHash<QUrl, QString> m_customIcons;
+    QHash<QString, int> m_gitStates;
+    QSet<QString> m_gitDirtyDirs;
+    mutable QHash<QString, QIcon> m_badgedIcons;
 };
 
 DirectoryModel::DirectoryModel(QObject *parent)
     : QObject(parent)
     , m_dirModel(new KDirModel(this))
+    , m_virtual(new VirtualColumnsProxy(this))
     , m_proxy(new Win7ColumnProxy(this))
 {
-    m_proxy->setSourceModel(m_dirModel);
+    m_virtual->setSourceModel(m_dirModel);
+    m_proxy->setSourceModel(m_virtual);
     m_proxy->setSortFoldersFirst(true);
     // Win7 ignores case when sorting
     m_proxy->setSortCaseSensitivity(Qt::CaseInsensitive);
@@ -428,6 +784,8 @@ DirectoryModel::DirectoryModel(QObject *parent)
 
     connect(lister, &KCoreDirLister::started, this, &DirectoryModel::loadingStarted);
     connect(lister, &KCoreDirLister::completed, this, &DirectoryModel::loadingFinished);
+    connect(lister, &KCoreDirLister::completed, this,
+            [this] { refreshGitStatus(); });
     connect(lister, &KCoreDirLister::percent, this, &DirectoryModel::loadingProgress);
     connect(lister, &KCoreDirLister::jobError, this, [this](KIO::Job *job) {
         // The failing job names the directory it was reading, which is not
@@ -469,8 +827,68 @@ QAbstractItemModel *DirectoryModel::model() const
 
 void DirectoryModel::setUrl(const QUrl &url)
 {
-    if (url.isValid())
+    if (url.isValid()) {
+        // The last folder's badges have no business on this one's rows
+        m_proxy->setGitChanges(QString(), {});
         m_dirModel->openUrl(url);
+    }
+}
+
+void DirectoryModel::refreshGitStatus()
+{
+    if (m_gitProcess) {
+        m_gitProcess->kill();
+        m_gitProcess->deleteLater();
+        m_gitProcess = nullptr;
+    }
+
+    const QUrl current = url();
+    if (!current.isLocalFile())
+        return;
+
+    QDir dir(current.toLocalFile());
+    while (!dir.exists(QStringLiteral(".git")) && !dir.isRoot())
+        dir.cdUp();
+    if (!dir.exists(QStringLiteral(".git")))
+        return;   // not a repository, and nothing to badge
+
+    const QString root = dir.absolutePath();
+    auto *process = new QProcess(this);
+    m_gitProcess = process;
+    connect(process, &QProcess::finished, this,
+            [this, process, root](int, QProcess::ExitStatus) {
+        if (m_gitProcess == process)
+            m_gitProcess = nullptr;
+
+        QHash<QString, int> states;
+        const QStringList lines =
+            QString::fromUtf8(process->readAllStandardOutput())
+                .split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        for (const QString &line : lines) {
+            if (line.length() < 4)
+                continue;
+            const QChar staged = line.at(0);
+            const QChar workTree = line.at(1);
+            QString path = line.mid(3);
+            const int arrow = path.indexOf(QStringLiteral(" -> "));
+            if (arrow >= 0)
+                path = path.mid(arrow + 4);
+            path = unquoteGitPath(path.trimmed());
+
+            int state = 1;
+            if (staged == QLatin1Char('?') && workTree == QLatin1Char('?'))
+                state = 3;
+            else if (staged != QLatin1Char(' ') && staged != QLatin1Char('?'))
+                state = 2;
+            states.insert(QDir::cleanPath(QDir(root).filePath(path)), state);
+        }
+        process->deleteLater();
+        m_proxy->setGitChanges(root, states);
+    });
+    process->start(QStringLiteral("git"),
+                   {QStringLiteral("-C"), root, QStringLiteral("status"),
+                    QStringLiteral("--porcelain"),
+                    QStringLiteral("--untracked-files=all")});
 }
 
 QUrl DirectoryModel::url() const
@@ -575,11 +993,19 @@ void DirectoryModel::setNameFilter(const QString &pattern)
     m_proxy->setFilterFixedString(pattern);
 }
 
+void DirectoryModel::setItemFilter(std::function<bool(const KFileItem &)> filter)
+{
+    m_proxy->setItemFilter(std::move(filter));
+}
+
 KFileItem DirectoryModel::itemForIndex(const QModelIndex &proxyIndex) const
 {
     if (!proxyIndex.isValid())
         return KFileItem();
-    return m_dirModel->itemForIndex(m_proxy->mapToSource(proxyIndex));
+    // Through both proxies: the column proxy's source is the virtual
+    // columns pass, whose source is the directory model itself
+    const QModelIndex source = m_virtual->mapToSource(m_proxy->mapToSource(proxyIndex));
+    return m_dirModel->itemForIndex(source);
 }
 
 QList<KFileItem> DirectoryModel::itemsForIndexes(const QModelIndexList &proxyIndexes) const
@@ -602,7 +1028,7 @@ QModelIndex DirectoryModel::indexForUrl(const QUrl &url) const
     const QModelIndex sourceIndex = m_dirModel->indexForUrl(url);
     if (!sourceIndex.isValid())
         return {};
-    return m_proxy->mapFromSource(sourceIndex);
+    return m_proxy->mapFromSource(m_virtual->mapFromSource(sourceIndex));
 }
 
 int DirectoryModel::rowCount() const

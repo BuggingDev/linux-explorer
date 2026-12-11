@@ -1,5 +1,6 @@
 #include "ui/control/pages/InstalledUpdatesPage.h"
 #include "DetailsPane.h"
+#include "ui/control/Commands.h"
 #include "ui/control/IconHelper.h"
 #include "ui/control/Win7Ui.h"
 
@@ -124,7 +125,8 @@ QList<SidebarLink> InstalledUpdatesPage::sidebarLinks()
     return {
         Nav::home("Control Panel Home"),
         Nav::to("Uninstall a program", PageId::ProgramsFeatures),
-        Nav::plain("Turn Linux features on or off"),
+        Nav::command("Turn Linux features on or off",
+                     kcm("kcm_componentchooser")),
     };
 }
 

@@ -1,8 +1,10 @@
 #pragma once
 
 #include "OptionsDialog.h"
+#include "SearchQuery.h"
 #include "Settings.h"
 
+#include <QDBusAbstractAdaptor>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -12,6 +14,9 @@
 #include <QSoundEffect>
 #include <QUrl>
 #include <QVariantMap>
+
+#include <functional>
+#include <optional>
 
 #include <KFileItem>
 
@@ -29,6 +34,8 @@ class PreviewPane;
 class TabStrip;
 class QAction;
 class QActionGroup;
+class QDragEnterEvent;
+class QDragMoveEvent;
 class QDropEvent;
 class QMenu;
 class QMimeData;
@@ -40,6 +47,7 @@ class QLabel;
 class QLineEdit;
 class QProgressBar;
 class QPropertyAnimation;
+class QStringListModel;
 class QModelIndex;
 class QPoint;
 class QPushButton;
@@ -48,6 +56,21 @@ class QWidget;
 namespace ControlPanel {
 class View;
 }
+
+// Answers a KWin scripting probe sent when a torn-off tab is let go, reporting
+// where the dragging window stands in the compositor's coordinates: a
+// Wayland client is never told that itself, and the cursor position a
+// drag in progress leaves behind is relative to the dragging window
+class DropAnchorAdaptor : public QDBusAbstractAdaptor {
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.explorer.DropAnchor")
+
+public:
+    explicit DropAnchorAdaptor(QObject *parent);
+
+public Q_SLOTS:
+    void report(const QString &token, const QString &xy);
+};
 
 // The Explorer window
 //
@@ -105,7 +128,7 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
     void closeEvent(QCloseEvent *event) override;
 
-    // Both move the frame line the selected tab has to be joined across
+
     void resizeEvent(QResizeEvent *event) override;
     void changeEvent(QEvent *event) override;
 
@@ -213,7 +236,8 @@ private:
     bool isFolderWritable(const QUrl &folder) const;
 
     // The command bar's selection dependent buttons
-    void rebuildContextualCommands();
+    void buildContextualCommands(QMenu &menu);
+    void buildSortMenu(QMenu &menu);
 
     void activateIndex(const QModelIndex &index);
     void openItems(const QList<KFileItem> &items);
@@ -294,6 +318,14 @@ private:
     // entry, so Back returns to the folder
     void startSearch();
 
+    // The typed filters over a search listing, balooScope adding the folder
+    // the indexed results are narrowed back to
+    void applySearchFilters(const SearchQuery &query, const QUrl &folder, bool balooScope);
+
+    // Shared by the search box and the search-again strip: picks Baloo for
+    // a contents search with an index to ask, the walking worker otherwise
+    void navigateToSearch(const QString &originalText, const QUrl &folder, bool contents);
+
     void setViewMode(Settings::ViewMode mode);
 
     // Scrolling up steps towards the larger icons
@@ -353,9 +385,44 @@ private:
     // the only one
     MainWindow *detachTab(int index);
 
+    // The tab taken out of this window altogether, for detachTab and for
+    // moving it into another window; the caller keeps the window itself
+    // meaningful afterwards, this only removes the tab and tidies the rest
+    TabState takeTab(int index);
+
+    // One tab into another open window, appended there and brought forward
+    // in it; the window's only tab merges the whole window instead
+    void moveTabToWindow(int index, MainWindow *target);
+
+    // The other open windows as a submenu, each entry running the given
+    // action on that window; shown in the tab menus so merging takes no
+    // drag, for a strip too small or a window too far to drag between
+    void addOtherWindowsMenu(QMenu &menu, const QString &title,
+                             const std::function<void(MainWindow *)> &action);
+
     // A tab dragged off the strip: its window comes up under the pointer
     // holding the tab where it was held, and follows until the button is let go
     void tearOffTab(int index, const QPoint &grab);
+
+    // Puts a just-shown window where its tab was let go. Wayland clients
+    // cannot place themselves, so on KWin this asks the compositor's
+    // scripting to set the frame geometry after the map instead
+    void placeWindowAtDrop(MainWindow *window, const QPoint &dropPos,
+                           const QPoint &grab);
+
+    // This window's client corner in global coordinates, as KWin reports
+    // it through a scripting probe answered over D-Bus. A Wayland client
+    // is never told where it stands, and the cursor position a drag in
+    // progress leaves behind is relative to this window, so a torn-off
+    // tab's window can only be put where it was let go with this known.
+    // Empty when the compositor will not say
+    std::optional<QPoint> globalClientOrigin();
+
+    // Where the pointer stands globally, as KWin reports it a moment
+    // after it comes up: the cursor position a drag leaves behind stops
+    // following once the pointer leaves this window's surface, so this
+    // is the only exact word for where a tab was let go on the desktop
+    std::optional<QPoint> globalCursorPos();
 
     // Carries this window under the pointer until the button comes up, the hot
     // spot, in the window's own coordinates, staying under it. Dropped on
@@ -364,6 +431,19 @@ private:
 
     // The window a tab drag carries, from its data, or null for any other drag
     static MainWindow *windowFromTabDrag(const QMimeData *data);
+
+    // The picture a carried window travels under where the compositor
+    // will not move the window itself, its tab's icon and name in Win7's
+    // hot colours
+    QPixmap tabDragPixmap(const QUrl &url, const QString &label);
+
+    // The detached tab a tab-only drag carries, from its data; false for a
+    // whole-window drag, whose tabs arrive by way of their window instead
+    static bool stateFromTabDrag(const QMimeData *data, TabState *state);
+
+    // A window made from a tab's saved state, alone in it: detachTab's
+    // window, and the one a tab let go on the desktop opens as
+    static MainWindow *windowFromState(const TabState &state);
 
     // Every tab of the other window, put in here at the given place, and that
     // window closed
@@ -375,10 +455,7 @@ private:
     void showTabContextMenu(int index, const QPoint &globalPos);
     void updateTabLabel(int index);
     void updateTabStripVisibility();
-
-    // Lays the piece that carries the selected tab across the frame line
-    // between the glass and the command bar
-    void layoutTabJoin();
+    void layoutNavigationJoin();
 
     // The location a new tab or window starts on, Computer as Win+E opens it
     static QUrl startLocation();
@@ -394,6 +471,13 @@ private:
     QPointer<MainWindow> m_joinWindow;
     int m_joinAt = 0;
 
+    // Set by the window a tab-only drag of this window's was dropped on,
+    // telling the drag's end it need not put the tab back where it was;
+    // escaping the drag sets the other, and puts it back there anyway
+    bool m_tabDragConsumed = false;
+    bool m_tabDragEscaped = false;
+    bool m_tabDragActive = false;
+
     // Closed by giving its tabs to another window, which the session and the
     // remembered window size take as no closing at all
     bool m_absorbed = false;
@@ -404,7 +488,7 @@ private:
     bool m_measureDrop = false;
 
     TabStrip *m_tabStrip = nullptr;
-    QWidget  *m_tabJoin = nullptr;
+    QWidget *m_captionButtons = nullptr;
 
     // Put back once the folder of a tab being brought forward has been read
     int m_pendingScroll = -1;
@@ -469,11 +553,13 @@ private:
     DetailsPane    *m_details = nullptr;
     PreviewPane    *m_previewPane = nullptr;
     QLineEdit      *m_searchBox = nullptr;
+    QStringListModel *m_searchHistory = nullptr;
 
     // Shown under the command bar only while search results are up
     QWidget *m_searchAgainBar = nullptr;
 
     QWidget     *m_navBar = nullptr;
+    QWidget     *m_navigationJoin = nullptr;
     QWidget     *m_pathBox = nullptr;
     QHBoxLayout *m_pathLayout = nullptr;
 
@@ -493,10 +579,9 @@ private:
     // the crumb links carry their own destination in the handler
     QHash<QObject *, QUrl> m_crumbArrows;
 
-    // The command bar, and the buttons rebuilt on selection change
     QWidget     *m_commandBar = nullptr;
-    QHBoxLayout *m_commandLayout = nullptr;
-    QList<QWidget *> m_contextualCommands;
+    QWidget *m_computerCommands = nullptr;
+    QWidget *m_fileCommands = nullptr;
 
     // Created once and shared by every menu and the command bar, so they cannot
     // disagree about a command's name or enabled state
@@ -512,6 +597,7 @@ private:
     QAction *m_actDelete = nullptr;
     QAction *m_actDeleteForever = nullptr;
     QAction *m_actRename = nullptr;
+    QAction *m_actShare = nullptr;
     QAction *m_actProperties = nullptr;
     QAction *m_actUndo = nullptr;
     QAction *m_actSelectAll = nullptr;
@@ -531,7 +617,9 @@ private:
     QAction *m_actUp = nullptr;
     QAction *m_actConnectDrives = nullptr;
     QAction *m_actMapDrive = nullptr;
+    QAction *m_actSystemProperties = nullptr;
     QAction *m_actPreviewPane = nullptr;
+    QAction *m_actDetailsPane = nullptr;
     QAction *m_actExtract = nullptr;
     QAction *m_actOptions = nullptr;
     QAction *m_actOpenAsAdmin = nullptr;
@@ -540,9 +628,7 @@ private:
     // Hidden with the Control Panel turned off, where it would only redirect
     QAction *m_actGoControlPanel = nullptr;
 
-    // Hidden rather than disabled in Computer, where Win7 has no such buttons
     QWidget *m_newButton = nullptr;
-    QWidget *m_newFolderButton = nullptr;
 
     QActionGroup *m_viewModeGroup = nullptr;
     QActionGroup *m_sortGroup = nullptr;
@@ -573,10 +659,6 @@ private:
     // make zooming do nothing at all on that hardware
     int m_zoomRemainder = 0;
 
-    // Alt on its own shows the classic menu bar, so this tracks whether it was
-    // pressed with no other key in between and the combinations still work
-    bool m_altAlone = false;
-
     QString m_freeSpace;
     QUrl    m_freeSpaceUrl;
 
@@ -601,4 +683,5 @@ private:
     bool m_detailsPaneWasShown = true;
 
     QSoundEffect m_navSound;
+
 };

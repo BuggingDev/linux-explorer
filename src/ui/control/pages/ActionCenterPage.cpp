@@ -51,9 +51,9 @@ ActionCenterPage::AcInfo ActionCenterPage::gatherInfo()
 QList<SidebarLink> ActionCenterPage::sidebarLinks()
 {
     return {
-        Nav::plain("Change Action Center settings"),
+        Nav::command("Change Action Center settings", kcm("kcm_notifications")),
         Nav::command("Change User Account Control settings", kcm("kcm_users")),
-        Nav::plain("View archived messages"),
+        Nav::command("View archived messages", kcm("kcm_notifications")),
         Nav::to("View performance information", PageId::Performance),
     };
 }
@@ -61,7 +61,10 @@ QList<SidebarLink> ActionCenterPage::sidebarLinks()
 QList<SidebarLink> ActionCenterPage::sidebarSeeAlso()
 {
     return {
-        Nav::plain("Backup and Restore"),
+        // Timeshift is the usual snapshot front end; without it the launcher
+        // says so rather than the link doing nothing
+        Nav::command("Backup and Restore",
+                     {QStringLiteral("timeshift-gtk")}),
         Nav::to("Linux Update", PageId::LinuxUpdate),
         Nav::to("Performance Information and Tools", PageId::Performance),
     };

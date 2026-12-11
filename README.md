@@ -28,6 +28,23 @@ This fork changes linux-explorer to look more like Windows 7:
 - The navigation pane shows Favorites (Desktop, Downloads, Recent Places),
   Libraries (Documents, Music, Pictures, Videos), Computer and Network.
 - Win+E opens Explorer on the Computer page.
+- The search box understands Win7-style filters (`kind:image`, `ext:pdf`,
+  `size:>10MB`, `date:week`) and remembers recent searches. A contents
+  search goes to the Baloo index when there is one.
+- Details view has Date created and Date accessed columns, for sorting
+  and grouping as well as showing.
+- Properties has more tabs: Details (image dimensions, media tags and
+  duration, document pages, from KFileMetaData), Customize for folders
+  (a template and the folder's own icon), Security (the getfacl access
+  list) and Previous Versions (snapper snapshots).
+- Disk usage on a folder or drive shows where its space went, biggest
+  first, with the capacity bar.
+- Files changed in a git repository carry a small badge on their icon,
+  orange for changed, green for staged, grey for untracked.
+- A library can include folders beyond its XDG one, from its right-click
+  menu or Library properties.
+- Every Control Panel sidebar link now opens the real settings page,
+  tool or dialog behind it.
 
 [docs/windows7.md](docs/windows7.md) lists every change and its source.
 
@@ -67,6 +84,10 @@ You'll also need libAeroQt. Build and install it from [libaero-qt](https://gitgu
 
 You don't need these, but some features won't work without them:
 
+`kfilemetadata` for media and document details in Properties\
+`baloo` for indexed file-contents search\
+`snapper` for Previous Versions in Properties\
+`git` for change badges on repository files\
 `kio-extras` for searching subfolders and opening zip files like folders\
 `kio-admin` for Open as Administrator\
 `ark` for Send to > Compressed (zipped) folder\
@@ -79,7 +100,7 @@ You don't need these, but some features won't work without them:
 Everything except yay is in the official repos:
 
 ```bash
-sudo pacman -S --needed kio-extras kio-admin ark ffmpegthumbs kdegraphics-thumbnailers kdenetwork-filesharing polkit ufw
+sudo pacman -S --needed kfilemetadata baloo snapper git kio-extras kio-admin ark ffmpegthumbs kdegraphics-thumbnailers kdenetwork-filesharing polkit ufw
 ```
 
 ## The Control Panel

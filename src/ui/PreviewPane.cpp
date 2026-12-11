@@ -1,4 +1,5 @@
 #include "PreviewPane.h"
+#include "Win7Format.h"
 #include "aero/text.h"
 #include "aero/artwork.h"
 
@@ -90,7 +91,7 @@ void PreviewPane::setItems(const QList<KFileItem> &items)
     QString detail = item.mimeComment();
     if (!item.isDir())
         detail = QStringLiteral("%1  •  %2").arg(item.mimeComment(),
-                                                 KIO::convertSize(item.size()));
+                                                 Win7Format::byteSize(item.size()));
     m_name->setText(item.text());
     m_detail->setText(detail);
 

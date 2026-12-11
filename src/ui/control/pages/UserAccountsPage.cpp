@@ -93,7 +93,7 @@ QList<SidebarLink> UserAccountsPage::sidebarLinks()
 QList<SidebarLink> UserAccountsPage::sidebarSeeAlso()
 {
     return {
-        Nav::plain("Parental Controls"),
+        // No Parental Controls entry: there is no Linux equivalent to open
         Nav::command("Credential Manager", kcm("kcm_kwallet5")),
     };
 }

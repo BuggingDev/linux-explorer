@@ -184,7 +184,9 @@ void DetailsPane::showFolderSummary(int itemCount, const QString &freeSpace)
     else
         count = tr("%1 items").arg(itemCount);
 
-    showContent(Aero::themeIcon({"folder"}), count, freeSpace);
+    // inode-directory first, so the pane's folder is the list's yellow one
+    // rather than the theme's blue "folder"
+    showContent(Aero::themeIcon({"inode-directory", "folder"}), count, freeSpace);
 }
 
 void DetailsPane::showComputer()

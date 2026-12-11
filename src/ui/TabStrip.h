@@ -6,11 +6,10 @@
 #include <QTimer>
 #include <QWidget>
 
+class QMimeData;
 class QDropEvent;
 
-// The row of folder tabs on the window's glass, under the address bar where
-// Internet Explorer 8 and Windows 7's own tab add-ons put theirs, with the
-// selected tab joining the command bar below it
+// The row of folder tabs on the window's glass above the address bar.
 //
 // Painted here rather than by QTabBar, whose tabs come from the style and whose
 // dragged tab is a snapshot the style draws, out of reach of anything set on
@@ -21,7 +20,7 @@ class TabStrip : public QWidget {
 public:
     explicit TabStrip(QWidget *parent = nullptr);
 
-    static constexpr int kHeight = 25;
+    static constexpr int kHeight = 32;
 
     int count() const;
     int currentIndex() const;
@@ -36,17 +35,13 @@ public:
     void setTab(int index, const QIcon &icon, const QString &text,
                 const QString &toolTip);
 
-    // The selected tab in this widget's coordinates, wherever a drag has it,
-    // for the piece the window lays over its frame to join it to the command bar
-    QRect currentTabRect() const;
-
-    // What that piece has to continue
-    static QColor selectedFill();
-    static QColor selectedBorder();
-
     // Where a tab held at the given point, relative to its own left edge and
     // the strip's top, is held once it is the only tab of a strip
     static QPoint loneTabPoint(const QPoint &grab);
+
+    // Outlines the given tabs briefly, for the ones a merge just brought
+    // in, so the eye lands where the new tabs appeared
+    void flashRange(int first, int last);
 
     // A tab being dragged between windows, as data a strip can take
     static QString tabMimeType();
@@ -78,9 +73,6 @@ Q_SIGNALS:
     // Another window's tab let go on this strip, to go in at the given place.
     // The event is still live, and has to be used before returning
     void tabWindowDropped(QDropEvent *event, int at);
-
-    // The selected tab's rectangle changed, by a resize, a scroll or a drag
-    void currentTabMoved();
 
 protected:
     bool event(QEvent *event) override;
@@ -133,6 +125,10 @@ private:
     void updateHover(const QPoint &pos);
     void endDrag();
 
+    // The dragged tab's name, as the window carrying it put it in the
+    // drag's data for the ghost tab to wear
+    QString dragLabel(const QMimeData *data) const;
+
     QList<Tab> m_tabs;
     int m_current = -1;
 
@@ -156,6 +152,21 @@ private:
     QTimer m_dropSwitch;
     int m_dropIndex = -1;
 
+    // Resting another window's drag on this strip raises this window, so
+    // the strip it would land on is not the one hidden behind the drag
+    QTimer m_raiseTimer;
+
     // Where another window's tab would go in, marked while it is dragged over
     int m_insertAt = -1;
+
+    // The name the dragged tab carries into its ghost, and the pulse that
+    // keeps the ghost breathing while it is on offer
+    QString m_dragLabel;
+    QTimer m_pulseTimer;
+    bool m_pulseOn = false;
+
+    // Tabs a merge just brought in, outlined until the timer runs out
+    int m_flashFirst = -1;
+    int m_flashLast = -1;
+    QTimer m_flashTimer;
 };

@@ -4,6 +4,7 @@
 
 #include <QList>
 #include <QModelIndex>
+#include <QPointer>
 #include <QUrl>
 #include <QWidget>
 
@@ -53,6 +54,10 @@ Q_SIGNALS:
     void selectionChanged();
     void viewModeChanged(Settings::ViewMode mode);
 
+protected:
+    // The rubber band from a press on empty space, on the page or a section
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
 private:
     // Hidden wholesale when its filter matches nothing
     struct Section {
@@ -65,10 +70,16 @@ private:
     };
 
     void buildSections();
-    void addSection(QVBoxLayout *layout, const QString &title, int category);
+    void addSection(QVBoxLayout *layout, const QString &title, const QList<int> &categories);
     void buildDetailsView();
     void applyMode();
     void updateSections();
+
+    // Selects the first drive the band touches, or none
+    void selectUnderBand();
+
+    // Ends the band and gives the mouse back
+    void endBand();
 
     QList<QAbstractItemView *> allViews() const;
 
@@ -97,4 +108,14 @@ private:
     // The sync clears the other views and so reenters through their own
     // selection signals
     bool m_syncing = false;
+
+    // The rubber band from a press on empty space: a layer over the page, the
+    // band in the page's coordinates and the state of the drag
+    QWidget *m_bandLayer = nullptr;
+    QRect m_band;
+    QPoint m_bandOrigin;
+    bool m_banding = false;
+    bool m_bandMoved = false;
+    // The widget holding the mouse for the drag
+    QPointer<QWidget> m_bandGrab;
 };

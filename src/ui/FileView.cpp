@@ -3,6 +3,7 @@
 #include <QScrollBar>
 #include "DirectoryModel.h"
 #include "GroupingProxy.h"
+#include "Win7Format.h"
 #include "aero/text.h"
 #include "aero/listview.h"
 #include "aero/palette.h"
@@ -22,6 +23,7 @@
 #include <QDropEvent>
 #include <QMouseEvent>
 #include <QPersistentModelIndex>
+#include <QStyleOption>
 #include <QStyleOptionButton>
 #include <QTimerEvent>
 #include <QHeaderView>
@@ -32,6 +34,7 @@
 #include <QMenu>
 #include <QMimeData>
 #include <QPainter>
+#include <QDebug>
 #include <QRubberBand>
 #include <QStackedWidget>
 #include <QStyledItemDelegate>
@@ -77,6 +80,8 @@ int defaultColumnWidth(int sourceColumn)
     case DirectoryModel::Name:
         return 260;
     case DirectoryModel::ModifiedTime:
+    case DirectoryModel::CreationTime:
+    case DirectoryModel::AccessTime:
         return 140;
     case DirectoryModel::Type:
         return 130;
@@ -96,6 +101,10 @@ QString columnTitle(int sourceColumn)
         return QObject::tr("Size");
     case DirectoryModel::ModifiedTime:
         return QObject::tr("Date modified");
+    case DirectoryModel::CreationTime:
+        return QObject::tr("Date created");
+    case DirectoryModel::AccessTime:
+        return QObject::tr("Date accessed");
     case DirectoryModel::Permissions:
         return QObject::tr("Permissions");
     case DirectoryModel::Owner:
@@ -115,6 +124,8 @@ const QList<int> &visualColumnOrder()
     static const QList<int> order = {
         DirectoryModel::Name,
         DirectoryModel::ModifiedTime,
+        DirectoryModel::CreationTime,
+        DirectoryModel::AccessTime,
         DirectoryModel::Type,
         DirectoryModel::Size,
         DirectoryModel::Permissions,
@@ -384,7 +395,7 @@ private:
         if (!item.isNull())
             text.type = item.mimeComment();
         if (!item.isNull() && !item.isDir())
-            text.size = KIO::convertSize(item.size());
+            text.size = Win7Format::byteSize(item.size());
 
         if (selected) {
             text.primary = palette.color(QPalette::HighlightedText);
@@ -488,7 +499,9 @@ private:
 };
 
 // The details view, plus the rubber band a tree lacks, which starts only on a
-// press that missed every row so it cannot compete with dragging an item out
+// press that missed every row so it cannot compete with dragging an item out.
+// The band and the selected row's highlight are the style's own, as the icon
+// views' are, so every view's selection looks the same
 class DetailsTree : public DropTarget<QTreeView> {
 public:
     using DropTarget<QTreeView>::DropTarget;
@@ -504,6 +517,9 @@ protected:
             if (!(event->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier)))
                 clearSelection();
             m_initial = selectionModel()->selection();
+            // Held for the drag, since a selection moving under the pointer can
+            // cost the view the release
+            viewport()->grabMouse();
             return;
         }
         DropTarget<QTreeView>::mousePressEvent(event);
@@ -515,12 +531,17 @@ protected:
             DropTarget<QTreeView>::mouseMoveEvent(event);
             return;
         }
+        // A release that never arrived, with no button held any more
+        if (!(event->buttons() & Qt::LeftButton)) {
+            endBand();
+            return;
+        }
 
-        if (!m_band)
-            m_band = new QRubberBand(QRubberBand::Rectangle, viewport());
         const QRect rect = QRect(m_origin, event->pos()).normalized();
-        m_band->setGeometry(rect);
-        m_band->show();
+        if (rect != m_bandRect) {
+            m_bandRect = rect;
+            viewport()->update();
+        }
 
         selectionModel()->select(m_initial, QItemSelectionModel::ClearAndSelect);
 
@@ -535,13 +556,54 @@ protected:
 
     void mouseReleaseEvent(QMouseEvent *event) override
     {
+        qWarning("BANDDBG details release banding=%d", int(m_banding));
         if (m_banding) {
-            m_banding = false;
-            if (m_band)
-                m_band->hide();
+            endBand();
             return;
         }
         DropTarget<QTreeView>::mouseReleaseEvent(event);
+    }
+
+    // The band is the style's own, as the icon views' is, painted here so that
+    // no stylesheet can restyle it into a bare outline
+    void paintEvent(QPaintEvent *event) override
+    {
+        QTreeView::paintEvent(event);
+        if (m_bandRect.isNull())
+            return;
+
+        QPainter painter(viewport());
+        QStyleOptionRubberBand option;
+        option.initFrom(this);
+        option.shape = QRubberBand::Rectangle;
+        option.opaque = false;
+        option.rect = m_bandRect;
+        style()->drawControl(QStyle::CE_RubberBand, &option, &painter, this);
+    }
+
+    // The selected row is one box, edge to edge: the style's item selection is
+    // laid across the whole row before the cells, which then sit over it, so no
+    // seams show between the cells
+    void drawRow(QPainter *painter, const QStyleOptionViewItem &options,
+                 const QModelIndex &index) const override
+    {
+        if (selectionModel()->isSelected(index)) {
+            QStyleOptionViewItem row = options;
+            row.rect = QRect(QPoint(0, options.rect.top()),
+                             QPoint(viewport()->width() - 1, options.rect.bottom()));
+            row.state |= QStyle::State_Selected;
+            row.viewItemPosition = QStyleOptionViewItem::Middle;
+            style()->drawPrimitive(QStyle::PE_PanelItemViewItem, &row, painter, this);
+        }
+        QTreeView::drawRow(painter, options, index);
+    }
+
+    void endBand()
+    {
+        m_banding = false;
+        m_bandRect = QRect();
+        viewport()->releaseMouse();
+        viewport()->update();
     }
 
 private:
@@ -567,7 +629,8 @@ private:
         return QRect(QPoint(left, top), QPoint(right, bottom));
     }
 
-    QRubberBand *m_band = nullptr;
+    // In viewport coordinates, painted over the rows
+    QRect m_bandRect;
     QItemSelection m_initial;
     QPoint m_origin;
     bool m_banding = false;
@@ -631,8 +694,9 @@ FileView::FileView(DirectoryModel *model, QWidget *parent)
     m_message = new QLabel(this);
     m_message->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_message->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
+    // The muted blue-grey Win7 sets its empty-folder line in, not body text
     m_message->setStyleSheet(QStringLiteral("background: transparent; color: %1;")
-                             .arg(QLatin1String(Aero::Palette::Text)));
+                             .arg(QLatin1String(Aero::Palette::MutedText)));
     Aero::setPointSize(m_message, 9);
     m_message->hide();
 
@@ -1228,9 +1292,16 @@ QList<QUrl> FileView::selectUrls(const QList<QUrl> &urls)
 
 void FileView::sortBy(int sourceColumn, Qt::SortOrder order)
 {
-    const int logical = m_model->viewColumnFor(sourceColumn);
-    if (logical < 0)
-        return;   // sorting by a column that is not on show has no indicator to move
+    int logical = m_model->viewColumnFor(sourceColumn);
+    if (logical < 0) {
+        // Sorting by a column that is not on show brings it on, since the
+        // Sort menu offering it and then doing nothing would be worse
+        m_model->setColumnVisible(sourceColumn, true);
+        configureColumns();
+        logical = m_model->viewColumnFor(sourceColumn);
+        if (logical < 0)
+            return;
+    }
     m_details->header()->setSortIndicator(logical, order);
 }
 

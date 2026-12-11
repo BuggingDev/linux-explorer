@@ -2,6 +2,8 @@
 #include "MessageBoxes.h"
 #include "aero/text.h"
 
+#include "Settings.h"
+
 #include <KApplicationTrader>
 #include <KIO/CopyJob>
 #include <KIO/DirectorySizeJob>
@@ -9,21 +11,39 @@
 #include <KIO/Global>
 #include <KOpenWithDialog>
 
+#ifdef EXPLORER_HAS_FILEMETADATA
+#include <KFileMetaData/ExtractorCollection>
+#include <KFileMetaData/SimpleExtractionResult>
+#endif
+
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDateTime>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QImageReader>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QProcess>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QStandardPaths>
 #include <QTabWidget>
+#include <QTextStream>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QtConcurrentRun>
 
+#include <algorithm>
 #include <cmath>
 
 #include <sys/stat.h>
@@ -31,8 +51,10 @@
 
 namespace {
 
-// Win7's Properties does not resize, and this is its size inside the frame
-constexpr int kDialogWidth = 362;
+// Win7's Properties does not resize, and this is its size inside the frame.
+// Wide enough for five tabs and a full date line, which the 362 it started
+// at clipped both of
+constexpr int kDialogWidth = 424;
 constexpr int kDialogHeight = 450;
 
 // Win7's buttons are all this size, wider labels included
@@ -54,6 +76,9 @@ constexpr int kCountInterval = 150;
 // Win7 writes a size as "10,1 MB (10 629 632 bytes)"
 QString sizeText(KIO::filesize_t bytes)
 {
+    if (bytes == 0) {
+        return QObject::tr("0 bytes");
+    }
     if (bytes < 1024) {
         return QObject::tr("%1 bytes (%1 bytes)").arg(bytes);
     }
@@ -152,6 +177,276 @@ QString hiddenName(const QString &name, bool hidden)
     }
 }
 
+// The folder's own .directory desktop entry, the Customize tab's storage:
+// its Icon key is the folder's icon on KDE desktops, and ExplorerTemplate
+// records which template was chosen so reopening the tab shows it back
+QString directoryFilePath(const QString &folder)
+{
+    return QDir(folder).filePath(QStringLiteral(".directory"));
+}
+
+// [Desktop Entry] values from a folder's .directory, empty when there is none
+QHash<QString, QString> readDirectoryEntries(const QString &folder)
+{
+    QHash<QString, QString> entries;
+    QFile file(directoryFilePath(folder));
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+        return entries;
+
+    bool inEntry = false;
+    QTextStream stream(&file);
+    while (!stream.atEnd()) {
+        const QString line = stream.readLine().trimmed();
+        if (line.startsWith(QLatin1Char('['))) {
+            inEntry = line.compare(QLatin1String("[Desktop Entry]"),
+                                   Qt::CaseInsensitive) == 0;
+            continue;
+        }
+        if (!inEntry)
+            continue;
+        const int equal = line.indexOf(QLatin1Char('='));
+        if (equal > 0)
+            entries.insert(line.left(equal).trimmed(),
+                           line.mid(equal + 1).trimmed());
+    }
+    return entries;
+}
+
+// Sets the given keys in the [Desktop Entry] section, an empty value removing
+// the key, every other line of the file left exactly as it was. The file is
+// created when the folder has none yet
+bool writeDirectoryEntries(const QString &folder,
+                           const QHash<QString, QString> &entries)
+{
+    const QString path = directoryFilePath(folder);
+    QStringList lines;
+    QFile existing(path);
+    if (existing.exists() && existing.open(QIODevice::ReadOnly | QIODevice::Text))
+        lines = QString::fromUtf8(existing.readAll()).split(QLatin1Char('\n'));
+
+    QHash<QString, QString> pending = entries;
+    bool inEntry = false;
+    bool sawSection = false;
+    QStringList out;
+    const auto flushPending = [&] {
+        for (auto it = pending.cbegin(); it != pending.cend(); ++it) {
+            if (!it.value().isEmpty())
+                out << QStringLiteral("%1=%2").arg(it.key(), it.value());
+        }
+        pending.clear();
+    };
+
+    for (const QString &line : lines) {
+        const QString trimmed = line.trimmed();
+        if (trimmed.startsWith(QLatin1Char('['))) {
+            if (inEntry)
+                flushPending();
+            inEntry = trimmed.compare(QLatin1String("[Desktop Entry]"),
+                                      Qt::CaseInsensitive) == 0;
+            sawSection = sawSection || inEntry;
+            out << line;
+            continue;
+        }
+        if (inEntry) {
+            const int equal = trimmed.indexOf(QLatin1Char('='));
+            const QString key = equal > 0 ? trimmed.left(equal).trimmed() : QString();
+            if (pending.contains(key)) {
+                const QString value = pending.take(key);
+                if (!value.isEmpty())
+                    out << QStringLiteral("%1=%2").arg(key, value);
+                continue;
+            }
+        }
+        out << line;
+    }
+    if (inEntry)
+        flushPending();
+    if (!sawSection) {
+        out.prepend(QStringLiteral("[Desktop Entry]"));
+        flushPending();
+    }
+
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+        return false;
+    file.write(out.join(QLatin1Char('\n')).toUtf8());
+    if (!out.isEmpty())
+        file.write("\n");
+    return file.error() == QFileDevice::NoError;
+}
+
+#ifdef EXPLORER_HAS_FILEMETADATA
+QString durationText(int seconds)
+{
+    if (seconds < 0)
+        return {};
+    const int hours = seconds / 3600;
+    const int minutes = (seconds % 3600) / 60;
+    const int secs = seconds % 60;
+    return hours > 0
+        ? QObject::tr("%1:%2:%3").arg(hours).arg(minutes, 2, 10, QLatin1Char('0'))
+                                  .arg(secs, 2, 10, QLatin1Char('0'))
+        : QObject::tr("%1:%2").arg(minutes).arg(secs, 2, 10, QLatin1Char('0'));
+}
+
+// "Label\tValue" rows for the Details tab, from the desktop's extractors:
+// image dimensions, media duration and tags, document page counts
+QStringList extractDetailRows(const QString &path, const QString &mime)
+{
+    KFileMetaData::SimpleExtractionResult result(
+        path, mime, KFileMetaData::ExtractionResult::ExtractMetaData);
+    KFileMetaData::ExtractorCollection collection;
+    for (KFileMetaData::Extractor *extractor : collection.fetchExtractors(mime)) {
+        extractor->extract(&result);
+        delete extractor;
+    }
+
+    const KFileMetaData::PropertyMultiMap properties = result.properties();
+    const auto textOf = [&properties](KFileMetaData::Property::Property property) {
+        const QList<QVariant> values = properties.values(property);
+        QStringList parts;
+        for (const QVariant &value : values) {
+            const QString text = value.toString().trimmed();
+            if (!text.isEmpty())
+                parts << text;
+        }
+        return parts.join(QStringLiteral(", "));
+    };
+
+    QStringList rows;
+    const auto addText = [&rows, &textOf](KFileMetaData::Property::Property property,
+                                          const QString &label) {
+        const QString value = textOf(property);
+        if (!value.isEmpty())
+            rows << QStringLiteral("%1\t%2").arg(label, value);
+    };
+
+    using Property = KFileMetaData::Property::Property;
+    addText(Property::Title, QObject::tr("Title"));
+    addText(Property::Artist, QObject::tr("Artist"));
+    addText(Property::Album, QObject::tr("Album"));
+    addText(Property::AlbumArtist, QObject::tr("Album Artist"));
+    addText(Property::Composer, QObject::tr("Composer"));
+    addText(Property::TrackNumber, QObject::tr("Track Number"));
+    addText(Property::ReleaseYear, QObject::tr("Year"));
+    addText(Property::Genre, QObject::tr("Genre"));
+
+    const QString duration = textOf(Property::Duration);
+    if (!duration.isEmpty()) {
+        bool ok = false;
+        const int seconds = duration.toInt(&ok);
+        rows << QStringLiteral("%1\t%2").arg(QObject::tr("Length"),
+                             ok ? durationText(seconds) : duration);
+    }
+    const QString bitrate = textOf(Property::BitRate);
+    if (!bitrate.isEmpty())
+        rows << QStringLiteral("%1\t%2 kbit/s").arg(QObject::tr("Bit rate"), bitrate);
+    const QString rate = textOf(Property::SampleRate);
+    if (!rate.isEmpty())
+        rows << QStringLiteral("%1\t%2 Hz").arg(QObject::tr("Sample Rate"), rate);
+    addText(Property::Channels, QObject::tr("Channels"));
+
+    const QString width = textOf(Property::Width);
+    const QString height = textOf(Property::Height);
+    if (!width.isEmpty() || !height.isEmpty()) {
+        rows << QStringLiteral("%1\t%2 x %3").arg(QObject::tr("Dimensions"),
+                                                  width.isEmpty() ? QStringLiteral("?") : width,
+                                                  height.isEmpty() ? QStringLiteral("?") : height);
+    }
+
+    const auto addCount = [&rows, &textOf](Property property, const QString &label) {
+        const QString value = textOf(property);
+        if (!value.isEmpty())
+            rows << QStringLiteral("%1\t%2").arg(label, value);
+    };
+    addCount(Property::PageCount, QObject::tr("Pages"));
+    addCount(Property::WordCount, QObject::tr("Words"));
+    addCount(Property::LineCount, QObject::tr("Lines"));
+
+    addText(Property::Author, QObject::tr("Author"));
+    addText(Property::Subject, QObject::tr("Subject"));
+    addText(Property::Description, QObject::tr("Description"));
+    addText(Property::Comment, QObject::tr("Comment"));
+    addText(Property::Keywords, QObject::tr("Tags"));
+    addText(Property::Manufacturer, QObject::tr("Camera Manufacturer"));
+    addText(Property::Model, QObject::tr("Camera Model"));
+
+    const QList<QVariant> taken = properties.values(Property::ImageDateTime);
+    if (!taken.isEmpty() && taken.first().canConvert<QDateTime>())
+        rows << QStringLiteral("%1\t%2").arg(QObject::tr("Date Taken"),
+                                             dateText(taken.first().toDateTime()));
+    return rows;
+}
+#endif
+
+// "Label\tSnapshot path" rows for the Previous Versions tab, from every
+// snapper config; empty when snapper or its snapshots are not there
+QStringList snapshotVersionRows(const QString &itemPath)
+{
+    QStringList rows;
+    if (QStandardPaths::findExecutable(QStringLiteral("snapper")).isEmpty())
+        return rows;
+
+    const auto run = [](const QStringList &arguments) {
+        QProcess process;
+        process.start(QStringLiteral("snapper"), arguments);
+        if (!process.waitForStarted(3000) || !process.waitForFinished(10000))
+            return QString();
+        return QString::fromUtf8(process.readAllStandardOutput());
+    };
+
+    QStringList configs;
+    for (const QString &line : run({QStringLiteral("list-configs")}).split(QLatin1Char('\n'))) {
+        const QString name = line.trimmed();
+        const bool dashesOnly = std::all_of(name.cbegin(), name.cend(),
+                                            [](QChar c) { return c == QLatin1Char('-'); });
+        if (name.isEmpty() || name == QLatin1String("Config") || dashesOnly)
+            continue;
+        configs << name.split(QLatin1Char(' '), Qt::SkipEmptyParts).first();
+    }
+
+    for (const QString &config : configs) {
+        QString subvolume;
+        QFile configFile(QStringLiteral("/etc/snapper/configs/%1").arg(config));
+        if (configFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            QTextStream stream(&configFile);
+            while (!stream.atEnd()) {
+                const QString line = stream.readLine();
+                if (line.startsWith(QStringLiteral("SUBVOLUME=")))
+                    subvolume = line.mid(10).trimmed().remove(QLatin1Char('"'));
+            }
+        }
+        if (subvolume.isEmpty())
+            subvolume = QStringLiteral("/");
+
+        const QString relative = QDir::cleanPath(itemPath).mid(QDir::cleanPath(subvolume).length());
+        const QString output = run({QStringLiteral("-c"), config,
+                                    QStringLiteral("list")});
+        for (const QString &rawLine : output.split(QLatin1Char('\n'))) {
+            const QString line = rawLine.simplified();
+            const QStringList fields = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+            if (fields.isEmpty())
+                continue;
+            bool numeric = false;
+            const int number = fields.first().toInt(&numeric);
+            if (!numeric || number == 0)
+                continue;   // the header, and the current snapshot itself
+
+            const QString snapshotPath = QDir::cleanPath(QStringLiteral("%1/.snapshots/%2/snapshot%3")
+                                                             .arg(QDir::cleanPath(subvolume))
+                                                             .arg(number)
+                                                             .arg(relative.isEmpty()
+                                                                      ? QString()
+                                                                      : relative));
+            if (!QFileInfo::exists(snapshotPath))
+                continue;
+            rows << QStringLiteral("%1\t%2")
+                        .arg(line, snapshotPath);
+        }
+    }
+    return rows;
+}
+
 } // namespace
 
 PropertiesDialog::PropertiesDialog(const KFileItem &item, QWidget *parent)
@@ -169,6 +464,11 @@ PropertiesDialog::PropertiesDialog(const KFileItem &item, QWidget *parent)
     auto *tabs = new QTabWidget;
     Aero::setPointSize(tabs, 9);
     tabs->addTab(buildGeneralTab(), tr("General"));
+    tabs->addTab(buildDetailsTab(), tr("Details"));
+    if (m_item.isDir())
+        tabs->addTab(buildCustomizeTab(), tr("Customize"));
+    tabs->addTab(buildSecurityTab(), tr("Security"));
+    tabs->addTab(buildPreviousVersionsTab(), tr("Previous Versions"));
     root->addWidget(tabs, 1);
 
     auto *buttons = new QHBoxLayout;
@@ -201,6 +501,16 @@ PropertiesDialog::PropertiesDialog(const KFileItem &item, QWidget *parent)
     connect(m_readOnly, &QCheckBox::toggled, this, touched);
     connect(m_hidden, &QCheckBox::toggled, this, touched);
     connect(m_name, &QLineEdit::textEdited, this, touched);
+    if (m_templateCombo) {
+        connect(m_templateCombo, &QComboBox::currentIndexChanged, this, touched);
+        connect(m_iconCombo, &QComboBox::currentIndexChanged, this, touched);
+        connect(m_iconCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+            const QString icon = m_iconCombo->currentData().toString();
+            m_iconPreview->setPixmap(QIcon::fromTheme(
+                icon.isEmpty() ? m_item.iconName() : icon,
+                QIcon::fromTheme(m_item.iconName())).pixmap(32, 32));
+        });
+    }
 
     setFixedSize(kDialogWidth, kDialogHeight);
 
@@ -332,6 +642,327 @@ QWidget *PropertiesDialog::buildGeneralTab()
     // Everything above keeps to the top, the space taking up the rest
     grid->setRowStretch(row, 1);
 
+    return page;
+}
+
+QWidget *PropertiesDialog::buildDetailsTab()
+{
+    auto *page = new QWidget;
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(kTabMargin, 12, kTabMargin, kTabMargin);
+    layout->setSpacing(10);
+
+    auto *holder = new QWidget;
+    m_detailsGrid = new QGridLayout(holder);
+    m_detailsGrid->setContentsMargins(0, 0, 0, 0);
+    m_detailsGrid->setHorizontalSpacing(kColumnGap);
+    m_detailsGrid->setVerticalSpacing(8);
+    m_detailsGrid->setColumnMinimumWidth(0, kLabelColumnWidth + 36);
+    m_detailsGrid->setColumnStretch(1, 1);
+
+    auto *scroll = new QScrollArea;
+    scroll->setWidget(holder);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    layout->addWidget(scroll, 1);
+
+    m_detailsStatus = Aero::label(tr("Reading details..."));
+    layout->addWidget(m_detailsStatus);
+
+    const auto fillRows = [this](const QStringList &rows) {
+        int row = 0;
+        for (const QString &entry : rows) {
+            const QStringList parts = entry.split(QLatin1Char('\t'));
+            if (parts.size() == 2)
+                addRow(m_detailsGrid, row, parts.first() + QLatin1Char(':'),
+                       parts.last());
+        }
+        if (row == 0) {
+            m_detailsStatus->setText(
+                tr("No additional details are available for this file."));
+        } else {
+            m_detailsStatus->hide();
+        }
+    };
+
+    if (m_item.isDir() || !m_item.isLocalFile()) {
+        m_detailsStatus->setText(tr("Details are available for files."));
+        return page;
+    }
+
+#ifdef EXPLORER_HAS_FILEMETADATA
+    const QString path = m_item.localPath();
+    const QString mime = m_item.mimetype();
+    auto *watcher = new QFutureWatcher<QStringList>(this);
+    connect(watcher, &QFutureWatcher<QStringList>::finished, this,
+            [this, watcher, fillRows] {
+        const QStringList rows = watcher->result();
+        watcher->deleteLater();
+        fillRows(rows);
+    });
+    watcher->setFuture(QtConcurrent::run([path, mime] {
+        return extractDetailRows(path, mime);
+    }));
+#else
+    // Without KFileMetaData the image size is the one detail worth the
+    // synchronous read, already in memory in thumbnail form
+    QStringList rows;
+    QImageReader reader(m_item.localPath());
+    const QSize size = reader.size();
+    if (!size.isEmpty()) {
+        rows << QStringLiteral("%1\t%2 x %3")
+                    .arg(tr("Dimensions"))
+                    .arg(size.width())
+                    .arg(size.height());
+    }
+    fillRows(rows);
+    if (rows.isEmpty())
+        m_detailsStatus->setText(tr("Install KFileMetaData to see more details."));
+#endif
+    return page;
+}
+
+QWidget *PropertiesDialog::buildCustomizeTab()
+{
+    auto *page = new QWidget;
+    auto *grid = new QGridLayout(page);
+    grid->setContentsMargins(kTabMargin, 12, kTabMargin, kTabMargin);
+    grid->setHorizontalSpacing(kColumnGap);
+    grid->setVerticalSpacing(10);
+    grid->setColumnMinimumWidth(0, kLabelColumnWidth + 36);
+    grid->setColumnStretch(1, 1);
+
+    const QHash<QString, QString> entries =
+        readDirectoryEntries(m_item.localPath());
+    const QString templateId =
+        entries.value(QStringLiteral("ExplorerTemplate"), QStringLiteral("general"));
+    const QString iconName = entries.value(QStringLiteral("Icon"));
+
+    int row = 0;
+    grid->addWidget(Aero::label(tr("Folder template:")), row, 0, 1, 2);
+    ++row;
+
+    m_templateCombo = new QComboBox;
+    Aero::setPointSize(m_templateCombo, 9);
+    const struct {
+        const char *id;
+        const char *label;
+    } templates[] = {
+        {"general", QT_TR_NOOP("General items")},
+        {"documents", QT_TR_NOOP("Documents")},
+        {"music", QT_TR_NOOP("Music")},
+        {"pictures", QT_TR_NOOP("Pictures")},
+        {"videos", QT_TR_NOOP("Videos")},
+    };
+    for (const auto &entry : templates)
+        m_templateCombo->addItem(tr(entry.label), QLatin1String(entry.id));
+    const int templateIndex = m_templateCombo->findData(templateId);
+    m_templateCombo->setCurrentIndex(templateIndex >= 0 ? templateIndex : 0);
+    grid->addWidget(m_templateCombo, row, 0, 1, 2);
+    ++row;
+
+    grid->addWidget(Aero::hairline(kSeparatorColor), row, 0, 1, 2);
+    ++row;
+    grid->addWidget(Aero::label(tr("Folder picture:")), row, 0, 1, 2);
+    ++row;
+
+    m_iconPreview = new QLabel;
+    m_iconPreview->setFixedSize(32, 32);
+    m_iconPreview->setAlignment(Qt::AlignCenter);
+    m_iconPreview->setPixmap(QIcon::fromTheme(
+        iconName.isEmpty() ? m_item.iconName() : iconName,
+        QIcon::fromTheme(m_item.iconName())).pixmap(32, 32));
+    grid->addWidget(m_iconPreview, row, 0, Qt::AlignLeft | Qt::AlignTop);
+
+    m_iconCombo = new QComboBox;
+    Aero::setPointSize(m_iconCombo, 9);
+    m_iconCombo->addItem(tr("(Default)"), QString());
+    const struct {
+        const char *name;
+        const char *icon;
+    } icons[] = {
+        {QT_TR_NOOP("Folder"), "folder"},
+        {QT_TR_NOOP("Documents"), "folder-documents"},
+        {QT_TR_NOOP("Music"), "folder-music"},
+        {QT_TR_NOOP("Pictures"), "folder-pictures"},
+        {QT_TR_NOOP("Videos"), "folder-videos"},
+        {QT_TR_NOOP("Downloads"), "folder-downloads"},
+        {QT_TR_NOOP("Home"), "user-home"},
+    };
+    for (const auto &entry : icons)
+        m_iconCombo->addItem(tr(entry.name), QLatin1String(entry.icon));
+    const int iconIndex = m_iconCombo->findData(iconName);
+    m_iconCombo->setCurrentIndex(iconIndex >= 0 ? iconIndex : 0);
+    grid->addWidget(m_iconCombo, row, 1);
+    ++row;
+    grid->setRowStretch(row, 1);
+
+    return page;
+}
+
+bool PropertiesDialog::applyCustomize()
+{
+    if (!m_item.isDir() || !m_templateCombo || !m_iconCombo)
+        return true;
+
+    const QString templateId = m_templateCombo->currentData().toString();
+    Settings::ViewMode mode = Settings::ViewMode::MediumIcons;
+    if (templateId == QLatin1String("pictures")
+        || templateId == QLatin1String("videos"))
+        mode = Settings::ViewMode::LargeIcons;
+    else if (templateId == QLatin1String("documents")
+             || templateId == QLatin1String("music"))
+        mode = Settings::ViewMode::Details;
+    Settings::setViewModeFor(m_item.url(), mode);
+
+    QHash<QString, QString> entries;
+    entries.insert(QStringLiteral("Type"), QStringLiteral("Directory"));
+    entries.insert(QStringLiteral("ExplorerTemplate"), templateId);
+    entries.insert(QStringLiteral("Icon"),
+                   m_iconCombo->currentData().toString());
+    if (!writeDirectoryEntries(m_item.localPath(), entries)) {
+        MessageBoxes::showError(
+            this, tr("Error Applying Folder Settings"),
+            tr("Cannot write the folder settings to %1.")
+                .arg(m_item.localPath()));
+        return false;
+    }
+    return true;
+}
+
+QWidget *PropertiesDialog::buildSecurityTab()
+{
+    auto *page = new QWidget;
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(kTabMargin, 12, kTabMargin, kTabMargin);
+    layout->setSpacing(10);
+
+    auto *intro = Aero::label(
+        tr("Access control list, as reported by getfacl. "
+           "Change permissions with chmod or setfacl from a terminal."));
+    intro->setWordWrap(true);
+    layout->addWidget(intro);
+
+    m_securityText = new QPlainTextEdit;
+    m_securityText->setReadOnly(true);
+    m_securityText->setLineWrapMode(QPlainTextEdit::NoWrap);
+    QFont mono = m_securityText->font();
+    mono.setFamily(QStringLiteral("monospace"));
+    Aero::setPointSize(m_securityText, 8);
+    m_securityText->setFont(mono);
+    m_securityText->setPlainText(tr("Reading access list..."));
+    layout->addWidget(m_securityText, 1);
+
+    if (!m_item.isLocalFile()) {
+        m_securityText->setPlainText(
+            tr("Access lists are available for local files only."));
+    } else if (QStandardPaths::findExecutable(QStringLiteral("getfacl")).isEmpty()) {
+        m_securityText->setPlainText(tr("getfacl is not installed."));
+    } else {
+        auto *process = new QProcess(this);
+        connect(process, &QProcess::finished, this,
+                [this, process](int, QProcess::ExitStatus) {
+            const QString output = QString::fromUtf8(process->readAllStandardOutput()).trimmed();
+            m_securityText->setPlainText(output.isEmpty()
+                ? tr("getfacl reported nothing for this file.")
+                : output);
+            process->deleteLater();
+        });
+        process->start(QStringLiteral("getfacl"), {m_item.localPath()});
+    }
+    return page;
+}
+
+QWidget *PropertiesDialog::buildPreviousVersionsTab()
+{
+    auto *page = new QWidget;
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(kTabMargin, 12, kTabMargin, kTabMargin);
+    layout->setSpacing(10);
+
+    auto *intro = Aero::label(
+        tr("Earlier versions saved as snapper snapshots. "
+           "Restoring replaces the current version with the snapshot's."));
+    intro->setWordWrap(true);
+    layout->addWidget(intro);
+
+    m_versionsList = new QListWidget;
+    Aero::setPointSize(m_versionsList, 9);
+    m_versionsList->addItem(tr("Searching snapshots..."));
+    layout->addWidget(m_versionsList, 1);
+
+    auto *buttons = new QHBoxLayout;
+    buttons->addStretch(1);
+    m_restoreVersion = new QPushButton(tr("Restore..."));
+    Aero::setPointSize(m_restoreVersion, 9);
+    m_restoreVersion->setFixedSize(kButtonWidth, kButtonHeight);
+    m_restoreVersion->setEnabled(false);
+    buttons->addWidget(m_restoreVersion);
+    layout->addLayout(buttons);
+
+    connect(m_versionsList, &QListWidget::itemSelectionChanged, this, [this] {
+        m_restoreVersion->setEnabled(m_versionsList->currentItem() != nullptr);
+    });
+
+    connect(m_restoreVersion, &QPushButton::clicked, this, [this] {
+        QListWidgetItem *selected = m_versionsList->currentItem();
+        if (!selected)
+            return;
+        const QString snapshotPath = selected->data(Qt::UserRole).toString();
+        const int answer = QMessageBox::question(
+            this, tr("Restore Previous Version"),
+            tr("Replace the current version of %1 with the snapshot in\n%2?")
+                .arg(m_item.name(), snapshotPath),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes)
+            return;
+
+        m_restoreVersion->setEnabled(false);
+        KIO::CopyJob *job = KIO::copy(
+            QUrl::fromLocalFile(snapshotPath), m_item.url(), KIO::Overwrite);
+        connect(job, &KJob::result, this, [this, job] {
+            m_restoreVersion->setEnabled(m_versionsList->currentItem() != nullptr);
+            if (job->error()) {
+                MessageBoxes::showError(
+                    this, tr("Restore Previous Version"),
+                    tr("Cannot restore %1.").arg(m_item.name()),
+                    job->errorString());
+            } else {
+                m_item.refresh();
+                MessageBoxes::showInformation(
+                    this, tr("Restore Previous Version"),
+                    tr("%1 has been restored.").arg(m_item.name()));
+            }
+        });
+    });
+
+    if (!m_item.isLocalFile()) {
+        m_versionsList->clear();
+        m_versionsList->addItem(tr("Snapshots are available for local files only."));
+        return page;
+    }
+
+    const QString path = m_item.localPath();
+    auto *watcher = new QFutureWatcher<QStringList>(this);
+    connect(watcher, &QFutureWatcher<QStringList>::finished, this,
+            [this, watcher] {
+        const QStringList rows = watcher->result();
+        watcher->deleteLater();
+        m_versionsList->clear();
+        if (rows.isEmpty()) {
+            m_versionsList->addItem(
+                tr("No snapper snapshots of this item were found."));
+            return;
+        }
+        for (const QString &entry : rows) {
+            const QStringList parts = entry.split(QLatin1Char('\t'));
+            if (parts.size() != 2)
+                continue;
+            auto *item = new QListWidgetItem(parts.first(), m_versionsList);
+            item->setData(Qt::UserRole, parts.last());
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([path] { return snapshotVersionRows(path); }));
     return page;
 }
 
@@ -493,6 +1124,11 @@ void PropertiesDialog::applyChanges(bool closeWhenDone)
                                    "just dots."));
         return;
     }
+
+    // The Customize tab's settings belong to the folder itself, before any
+    // rename below moves it
+    if (!applyCustomize())
+        return;
 
     // Read-only first, while the item is still under its old name
     const bool wantReadOnly = m_readOnly->isChecked();

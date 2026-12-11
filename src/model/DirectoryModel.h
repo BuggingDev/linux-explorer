@@ -7,9 +7,13 @@
 
 #include <KFileItem>
 
+#include <functional>
+
 class KDirModel;
+class VirtualColumnsProxy;
 class Win7ColumnProxy;
 class QAbstractItemModel;
+class QProcess;
 
 // KIO's directory model and its sorting proxy, bolted together and translating
 // between the proxy indices the views speak and the items the rest of the app
@@ -28,6 +32,10 @@ public:
         Owner,
         Group,
         Type,
+        // Beyond KDirModel's own seven: the proxy in DirectoryModel.cpp
+        // synthesises these from the item's times, as Win7 lists them
+        CreationTime,
+        AccessTime,
         ColumnCount,
     };
 
@@ -67,6 +75,10 @@ public:
     // Filters what is already listed, searching subfolders being a navigation
     void setNameFilter(const QString &pattern);
 
+    // The SearchQuery filters (ext:, kind:, size:, date:) applied over a
+    // listing; an empty function clears them
+    void setItemFilter(std::function<bool(const KFileItem &)> filter);
+
     // An invalid index yields a null item
     KFileItem itemForIndex(const QModelIndex &proxyIndex) const;
     QList<KFileItem> itemsForIndexes(const QModelIndexList &proxyIndexes) const;
@@ -95,6 +107,12 @@ Q_SIGNALS:
     void itemsRenamed(const QList<QUrl> &urls);
 
 private:
+    // Asks git which files under the current folder are changed, so the
+    // proxy can badge them; silent where there is no repository
+    void refreshGitStatus();
+
     KDirModel *m_dirModel = nullptr;
+    VirtualColumnsProxy *m_virtual = nullptr;
     Win7ColumnProxy *m_proxy = nullptr;
+    QProcess *m_gitProcess = nullptr;
 };

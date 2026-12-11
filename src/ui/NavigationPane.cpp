@@ -16,15 +16,20 @@
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
+#include <QDialog>
 #include <QEnterEvent>
+#include <QFileDialog>
 #include <QFileInfo>
+#include <QFont>
 #include <QFutureWatcher>
 #include <QHash>
 #include <QInputDialog>
+#include <QListWidget>
 #include <QMenu>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPushButton>
 #include <QLinearGradient>
 #include <QStyledItemDelegate>
 #include <QToolTip>
@@ -103,6 +108,28 @@ constexpr int kGroupSpacing = 10;
 constexpr int kFrequentRole = Qt::UserRole + 3;
 constexpr int kPinnedRole = Qt::UserRole + 4;
 
+// Which library a Libraries row belongs to, primary or included alike
+constexpr int kLibraryRole = Qt::UserRole + 5;
+
+// The XDG folder a library id stands for, for the properties dialog
+QString libraryPrimaryDir(const QString &libraryId)
+{
+    const struct {
+        const char *id;
+        QStandardPaths::StandardLocation location;
+    } libraries[] = {
+        {"documents", QStandardPaths::DocumentsLocation},
+        {"music", QStandardPaths::MusicLocation},
+        {"pictures", QStandardPaths::PicturesLocation},
+        {"videos", QStandardPaths::MoviesLocation},
+    };
+    for (const auto &library : libraries) {
+        if (libraryId == QLatin1String(library.id))
+            return QDir::cleanPath(QStandardPaths::writableLocation(library.location));
+    }
+    return {};
+}
+
 // Windows 10 and 11 list up to ten folders used often
 constexpr int kMaxFrequent = 10;
 
@@ -169,7 +196,9 @@ public:
         const bool pinned = index.data(kPinnedRole).toBool();
         const bool frequent = index.data(kFrequentRole).toBool();
         const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
-        if (!pinned && !(frequent && hovered))
+        // Hover only, pinned rows included: a column of pins down the
+        // pane's edge is a Windows 10 tell Win7's pane does not have
+        if (!hovered || (!pinned && !frequent))
             return;
 
         const bool hot = m_hot->isValid() && *m_hot == index;
@@ -476,6 +505,11 @@ QStringList NavigationPane::placesSignature() const
                               QString::number(m_places->setupNeeded(index)));
     }
 
+    for (const char *id : {"documents", "music", "pictures", "videos"}) {
+        signature << QStringLiteral("library|%1|%2").arg(QLatin1String(id),
+                                                         Settings::libraryFolders(QLatin1String(id)).join(QLatin1Char('|')));
+    }
+
     const bool frequent = Settings::showFrequentFolders();
     signature << QStringLiteral("frequent|%1").arg(frequent);
     if (frequent) {
@@ -506,13 +540,15 @@ QTreeWidgetItem *NavigationPane::itemForUrl(const QUrl &url) const
     return nullptr;
 }
 
-QTreeWidgetItem *NavigationPane::addGroup(const QString &title,
-                                          std::initializer_list<const char *> iconNames,
-                                          const QUrl &url)
+QTreeWidgetItem *NavigationPane::addGroup(const QString &title, const QUrl &url)
 {
     auto *item = new QTreeWidgetItem(m_tree);
     item->setText(0, title);
-    item->setIcon(0, Aero::themeIcon(iconNames));
+    // Win7's headings are bold text with nothing beside them; the icons
+    // they had here were the places panel's, not Explorer's
+    QFont font = item->font(0);
+    font.setBold(true);
+    item->setFont(0, font);
     item->setData(0, kPlaceRowRole, -1);
     if (url.isValid()) {
         item->setData(0, Qt::UserRole, url);
@@ -709,32 +745,29 @@ void NavigationPane::rebuild()
     m_tree->clear();
     m_hotPin = QPersistentModelIndex();
 
-    QTreeWidgetItem *favorites =
-        addGroup(tr("Favorites"), {"favorites", "bookmarks", "starred"});
+    QTreeWidgetItem *favorites = addGroup(tr("Favorites"));
     m_favorites = favorites;
-    QTreeWidgetItem *libraries =
-        addGroup(tr("Libraries"), {"folder-library", "folder-documents", "folder"});
-    QTreeWidgetItem *computer =
-        addGroup(tr("Computer"), {"computer", "computer-laptop"}, Locations::computer());
+    QTreeWidgetItem *libraries = addGroup(tr("Libraries"));
+    QTreeWidgetItem *computer = addGroup(tr("Computer"), Locations::computer());
     QTreeWidgetItem *network =
-        addGroup(tr("Network"), {"folder-network", "network-workgroup", "network-server"},
-                 QUrl(QStringLiteral("remote:/")));
+        addGroup(tr("Network"), QUrl(QStringLiteral("remote:/")));
 
     // Win7's four libraries, always listed and in this order, whether or not
     // the places model has a bookmark for them
     struct Library {
+        const char *id;
         QStandardPaths::StandardLocation location;
         QString name;
         QIcon icon;
     };
     const Library libraryFolders[] = {
-        {QStandardPaths::DocumentsLocation, tr("Documents"),
+        {"documents", QStandardPaths::DocumentsLocation, tr("Documents"),
          Aero::themeIcon({"folder-documents", "folder"})},
-        {QStandardPaths::MusicLocation, tr("Music"),
+        {"music", QStandardPaths::MusicLocation, tr("Music"),
          Aero::themeIcon({"folder-music", "folder-sound", "folder"})},
-        {QStandardPaths::PicturesLocation, tr("Pictures"),
+        {"pictures", QStandardPaths::PicturesLocation, tr("Pictures"),
          Aero::themeIcon({"folder-pictures", "folder-image", "folder"})},
-        {QStandardPaths::MoviesLocation, tr("Videos"),
+        {"videos", QStandardPaths::MoviesLocation, tr("Videos"),
          Aero::themeIcon({"folder-videos", "folder-video", "folder"})},
     };
     QHash<QString, QModelIndex> libraryPlaces;
@@ -742,6 +775,7 @@ void NavigationPane::rebuild()
     // Win7 lists the drives under Computer before the network locations, which
     // the places model files first
     QList<QModelIndex> networkLocations;
+    QSet<QString> computerPaths;
 
     for (int row = 0; row < m_places->rowCount(); ++row) {
         const QModelIndex index = m_places->index(row, 0);
@@ -805,6 +839,17 @@ void NavigationPane::rebuild()
             continue;   // saved searches, tags and anything new upstream adds
         }
         addEntry(group, index);
+        if (group == computer && placeUrl.isLocalFile())
+            computerPaths.insert(QDir::cleanPath(placeUrl.toLocalFile()));
+    }
+
+    const QIcon windowsDriveIcon = Aero::themeIcon({"drive-harddisk"});
+    for (const auto &drive : DriveLabel::mountedWindowsDrives()) {
+        const QString path = QDir::cleanPath(drive.url.toLocalFile());
+        if (!computerPaths.contains(path)) {
+            addFolderEntry(computer, drive.url, drive.name, windowsDriveIcon);
+            computerPaths.insert(path);
+        }
     }
 
     for (const QModelIndex &index : std::as_const(networkLocations))
@@ -815,10 +860,27 @@ void NavigationPane::rebuild()
         if (dir.isEmpty() || dir == QDir::homePath() || hiddenLibraries.contains(dir))
             continue;
         const auto place = libraryPlaces.constFind(dir);
+        const int childrenBefore = libraries->childCount();
         if (place != libraryPlaces.constEnd())
             addEntry(libraries, place.value());
         else if (QFileInfo(dir).isDir())
             addFolderEntry(libraries, QUrl::fromLocalFile(dir), library.name, library.icon);
+        if (libraries->childCount() > childrenBefore) {
+            libraries->child(libraries->childCount() - 1)
+                ->setData(0, kLibraryRole, QLatin1String(library.id));
+        }
+
+        // The folders included in this library ride right under it, with
+        // the library's own icon, so the group reads as one library
+        for (const QString &included : Settings::libraryFolders(QLatin1String(library.id))) {
+            const QString clean = QDir::cleanPath(included);
+            if (clean == dir || !QFileInfo(clean).isDir())
+                continue;
+            addFolderEntry(libraries, QUrl::fromLocalFile(clean),
+                           QFileInfo(clean).fileName(), library.icon);
+            libraries->child(libraries->childCount() - 1)
+                ->setData(0, kLibraryRole, QLatin1String(library.id));
+        }
     }
 
     // After the pinned ones, leaving out anything the pane already lists
@@ -926,6 +988,91 @@ void NavigationPane::syncHighlight()
         m_tree->scrollToItem(item);
 }
 
+void NavigationPane::showLibraryProperties(const QString &libraryId,
+                                           const QString &primaryDir)
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Library Properties"));
+    auto *root = new QVBoxLayout(&dialog);
+    root->addWidget(Aero::label(
+        tr("Folders included in this library. The first is the default "
+           "save location.")));
+
+    auto *list = new QListWidget;
+    Aero::setPointSize(list, 9);
+    list->setMinimumSize(420, 160);
+    root->addWidget(list);
+
+    auto *primary = new QListWidgetItem(
+        tr("%1 (default save location)").arg(primaryDir), list);
+    primary->setFlags(Qt::ItemIsEnabled);
+    primary->setData(Qt::UserRole, primaryDir);
+    for (const QString &path : Settings::libraryFolders(libraryId)) {
+        auto *item = new QListWidgetItem(path, list);
+        item->setData(Qt::UserRole, path);
+    }
+    if (list->count() > 1)
+        list->setCurrentRow(1);
+
+    auto *row = new QHBoxLayout;
+    auto *add = new QPushButton(tr("Include..."));
+    auto *remove = new QPushButton(tr("Remove"));
+    auto *close = new QPushButton(tr("Close"));
+    for (QPushButton *button : {add, remove, close}) {
+        Aero::setPointSize(button, 9);
+        button->setFixedSize(75, 23);
+    }
+    row->addWidget(add);
+    row->addWidget(remove);
+    row->addStretch(1);
+    row->addWidget(close);
+    root->addLayout(row);
+
+    const auto refreshRemove = [list, remove] {
+        QListWidgetItem *current = list->currentItem();
+        remove->setEnabled(current != nullptr
+                           && list->row(current) > 0);
+    };
+    connect(list, &QListWidget::itemSelectionChanged, &dialog, refreshRemove);
+    refreshRemove();
+
+    connect(add, &QPushButton::clicked, &dialog, [&dialog, list, libraryId, this] {
+        const QString dirPath = QFileDialog::getExistingDirectory(
+            &dialog, tr("Include a folder in this library"));
+        if (dirPath.isEmpty())
+            return;
+        const QString clean = QDir::cleanPath(dirPath);
+        QStringList included = Settings::libraryFolders(libraryId);
+        if (included.contains(clean))
+            return;
+        included.append(clean);
+        Settings::setLibraryFolders(libraryId, included);
+        auto *item = new QListWidgetItem(clean, list);
+        item->setData(Qt::UserRole, clean);
+        list->setCurrentItem(item);
+        m_placesSignature.clear();
+        rebuild();
+    });
+
+    connect(remove, &QPushButton::clicked, &dialog,
+            [&dialog, list, libraryId, refreshRemove, this] {
+        QListWidgetItem *current = list->currentItem();
+        if (!current || list->row(current) == 0)
+            return;
+        const QString path = current->data(Qt::UserRole).toString();
+        QStringList included = Settings::libraryFolders(libraryId);
+        included.removeAll(path);
+        Settings::setLibraryFolders(libraryId, included);
+        delete current;
+        refreshRemove();
+        m_placesSignature.clear();
+        rebuild();
+    });
+
+    connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
+    dialog.exec();
+}
+
 void NavigationPane::showContextMenu(const QPoint &pos)
 {
     QTreeWidgetItem *item = m_tree->itemAt(pos);
@@ -964,6 +1111,30 @@ void NavigationPane::showContextMenu(const QPoint &pos)
         });
         menu.addAction(tr("Clear frequently used folders"), this,
                        [] { FrequentFolders::instance()->clear(); });
+        menu.addSeparator();
+    }
+
+    // A Libraries row, primary or one of the folders included in it
+    const QString libraryId = item->data(0, kLibraryRole).toString();
+    if (!libraryId.isEmpty()) {
+        menu.addAction(tr("Include a folder..."), this, [this, libraryId] {
+            const QString dir = QFileDialog::getExistingDirectory(
+                this, tr("Include a folder in this library"));
+            if (dir.isEmpty())
+                return;
+            QStringList included = Settings::libraryFolders(libraryId);
+            const QString clean = QDir::cleanPath(dir);
+            if (!included.contains(clean)) {
+                included.append(clean);
+                Settings::setLibraryFolders(libraryId, included);
+                m_placesSignature.clear();
+                rebuild();
+            }
+        });
+        menu.addAction(tr("Library properties..."), this,
+                       [this, libraryId] {
+                           showLibraryProperties(libraryId, libraryPrimaryDir(libraryId));
+                       });
         menu.addSeparator();
     }
 

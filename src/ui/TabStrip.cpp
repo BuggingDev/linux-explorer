@@ -4,6 +4,7 @@
 
 #include <QApplication>
 #include <QContextMenuEvent>
+#include <QDataStream>
 #include <QDragEnterEvent>
 #include <QDragLeaveEvent>
 #include <QDragMoveEvent>
@@ -16,16 +17,16 @@
 #include <QPainterPath>
 #include <QToolTip>
 #include <QWheelEvent>
+#include <QWindow>
 
 namespace {
 
-// Lined up with the back button at the start of the address row above
-constexpr int kLeftMargin = 4;
+// Lined up with the navigation controls below.
+constexpr int kLeftMargin = 6;
 constexpr int kRightMargin = 6;
 
-// Windows 11 stops growing its tabs at about this width, and below the
-// smallest the row scrolls instead of squeezing the names to nothing
-constexpr int kMaxTabWidth = 200;
+// Tabs scroll once there is too little space to keep the names readable.
+constexpr int kMaxTabWidth = 184;
 constexpr int kMinTabWidth = 72;
 constexpr int kTabGap = 2;
 
@@ -34,21 +35,22 @@ constexpr int kInactiveTop = 4;
 constexpr int kSelectedTop = 2;
 
 constexpr int kNewTabWidth = 28;
-constexpr int kNewTabTop = 6;
+constexpr int kNewTabTop = 8;
 
 constexpr int kCloseSize = 14;
 constexpr int kIconSize = 16;
 constexpr int kPadding = 6;
-constexpr int kRadius = 3;
+constexpr int kRadius = 4;
 
 // Below this a tab has no room for a close button unless it is the selected one
 constexpr int kCloseMinWidth = 96;
 
-// How far off the strip a dragged tab has to go to come away as a window
-constexpr int kTearDistance = 28;
-
 // How long a file drag has to rest on a tab before it switches to it
 constexpr int kDropSwitchDelay = 600;
+
+// How long another window's drag has to rest on this strip before this
+// window comes to the front of the others it is over
+constexpr int kRaiseDelay = 450;
 
 // Windows 7's tab control colours, the resting tabs left partly see-through so
 // the glass behind them still shows as it does through Internet Explorer's
@@ -63,20 +65,20 @@ const QColor kHotBottom(167, 217, 245, 240);
 const QColor kBevel(255, 255, 255, 150);
 const QColor kText(0x1E, 0x1E, 0x1E);
 
-// The top row of the command bar's artwork, which the selected tab runs into
-const QColor kSelectedFillTop(255, 255, 255);
-const QColor kSelectedFillBottom(250, 252, 253);
-const QColor kSelectedBorder(0x8E, 0x9D, 0xB0);
+const QColor kSelectedFillTop(251, 254, 255, 245);
+const QColor kSelectedFillBottom(212, 228, 242, 240);
+const QColor kSelectedBorder(93, 117, 139, 200);
 
-// A tab's outline, open at the bottom where it meets the bar or the command bar
+// The inner highlight runs around the top and sides of a tab.
 QPainterPath tabOutline(const QRectF &r)
 {
     QPainterPath path;
     path.moveTo(r.left(), r.bottom());
-    path.lineTo(r.left(), r.top() + kRadius);
-    path.quadTo(r.left(), r.top(), r.left() + kRadius, r.top());
-    path.lineTo(r.right() - kRadius, r.top());
-    path.quadTo(r.right(), r.top(), r.right(), r.top() + kRadius);
+    constexpr qreal inset = 2;
+    path.lineTo(r.left() + inset, r.top() + kRadius);
+    path.quadTo(r.left() + inset, r.top(), r.left() + inset + kRadius, r.top());
+    path.lineTo(r.right() - inset - kRadius, r.top());
+    path.quadTo(r.right() - inset, r.top(), r.right() - inset, r.top() + kRadius);
     path.lineTo(r.right(), r.bottom());
     return path;
 }
@@ -108,7 +110,23 @@ TabStrip::TabStrip(QWidget *parent)
         m_current = m_dropIndex;
         update();
         Q_EMIT tabClicked(m_current);
-        Q_EMIT currentTabMoved();
+    });
+
+    m_raiseTimer.setSingleShot(true);
+    m_raiseTimer.setInterval(kRaiseDelay);
+    connect(&m_raiseTimer, &QTimer::timeout, this, [this] { window()->raise(); });
+
+    m_pulseTimer.setInterval(90);
+    connect(&m_pulseTimer, &QTimer::timeout, this, [this] {
+        m_pulseOn = !m_pulseOn;
+        update();
+    });
+
+    m_flashTimer.setSingleShot(true);
+    m_flashTimer.setInterval(700);
+    connect(&m_flashTimer, &QTimer::timeout, this, [this] {
+        m_flashFirst = m_flashLast = -1;
+        update();
     });
 }
 
@@ -139,7 +157,6 @@ void TabStrip::setCurrentIndex(int index)
     m_current = index;
     ensureVisible(index);
     update();
-    Q_EMIT currentTabMoved();
 }
 
 void TabStrip::insertTab(int index, const QIcon &icon, const QString &text,
@@ -153,7 +170,6 @@ void TabStrip::insertTab(int index, const QIcon &icon, const QString &text,
         ++m_current;
     clampScroll();
     update();
-    Q_EMIT currentTabMoved();
 }
 
 void TabStrip::removeTab(int index)
@@ -169,7 +185,6 @@ void TabStrip::removeTab(int index)
     m_hover = -1;
     clampScroll();
     update();
-    Q_EMIT currentTabMoved();
 }
 
 void TabStrip::setTab(int index, const QIcon &icon, const QString &text,
@@ -179,16 +194,6 @@ void TabStrip::setTab(int index, const QIcon &icon, const QString &text,
         return;
     m_tabs[index] = Tab{icon, text, toolTip};
     update();
-}
-
-QColor TabStrip::selectedFill()
-{
-    return kSelectedFillBottom;
-}
-
-QColor TabStrip::selectedBorder()
-{
-    return kSelectedBorder;
 }
 
 QPoint TabStrip::loneTabPoint(const QPoint &grab)
@@ -262,13 +267,6 @@ QRect TabStrip::tabRect(int index) const
     return rect;
 }
 
-QRect TabStrip::currentTabRect() const
-{
-    if (m_current < 0)
-        return {};
-    return tabRect(m_current);
-}
-
 QRect TabStrip::closeRect(int index) const
 {
     const QRect r = tabRect(index);
@@ -311,12 +309,36 @@ int TabStrip::insertionAt(int x) const
     return qBound(0, qRound(double(left) / tabWidth()), int(m_tabs.size()));
 }
 
+QString TabStrip::dragLabel(const QMimeData *data) const
+{
+    if (!data || !data->hasFormat(tabMimeType()))
+        return {};
+    QDataStream stream(data->data(tabMimeType()));
+    qint64 pid = 0;
+    quintptr address = 0;
+    QString label;
+    stream >> pid >> address >> label;
+    return stream.status() == QDataStream::Ok ? label : QString();
+}
+
+void TabStrip::flashRange(int first, int last)
+{
+    m_flashFirst = qMax(0, first);
+    m_flashLast = qMin(last, count() - 1);
+    if (m_flashLast < m_flashFirst) {
+        m_flashFirst = m_flashLast = -1;
+        return;
+    }
+    m_flashTimer.start();
+    update();
+}
+
 void TabStrip::paintTab(QPainter &painter, int index, const QRect &rect) const
 {
     const Tab &tab = m_tabs.at(index);
     const bool selected = index == m_current;
     const bool hot = !selected && index == m_hover;
-    const QRectF r = QRectF(rect).adjusted(0.5, 0.5, -0.5, 0);
+    const QRectF r = QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5);
 
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, true);
@@ -324,6 +346,8 @@ void TabStrip::paintTab(QPainter &painter, int index, const QRect &rect) const
     QLinearGradient fill(r.topLeft(), r.bottomLeft());
     if (selected) {
         fill.setColorAt(0.0, kSelectedFillTop);
+        fill.setColorAt(0.48, QColor(238, 247, 253, 240));
+        fill.setColorAt(0.55, QColor(218, 233, 245, 240));
         fill.setColorAt(1.0, kSelectedFillBottom);
     } else if (hot) {
         fill.setColorAt(0.0, kHotTop);
@@ -348,7 +372,7 @@ void TabStrip::paintTab(QPainter &painter, int index, const QRect &rect) const
     else if (hot)
         border = kHotBorder;
     painter.setPen(QPen(border, 1));
-    painter.drawPath(tabOutline(r));
+    painter.drawPath(tabShape(r));
     painter.restore();
 
     // The icon and the name, the name stopping short of the close button
@@ -412,36 +436,32 @@ void TabStrip::paintClose(QPainter &painter, const QRect &rect, bool selected,
 
 void TabStrip::paintNewTab(QPainter &painter) const
 {
-    const QRect rect = newTabRect();
-    const QRectF r = QRectF(rect).adjusted(0.5, 0.5, -0.5, 0);
+    // Keep the full tab-sized hit area around the smaller glass button.
+    const QRectF r = QRectF(newTabRect()).adjusted(2.5, 0.5, -1.5, -2.5);
     const bool hot = m_hoverNew || m_pressedNew;
 
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, true);
     QLinearGradient fill(r.topLeft(), r.bottomLeft());
-    if (hot) {
+    if (m_pressedNew) {
+        fill.setColorAt(0, kHotBottom);
+        fill.setColorAt(1, kHotMid);
+    } else if (hot) {
         fill.setColorAt(0.0, kHotTop);
         fill.setColorAt(0.5, kHotMid);
         fill.setColorAt(0.51, kHotLow);
         fill.setColorAt(1.0, kHotBottom);
     } else {
-        // Fainter than a tab, a stub waiting to become one as Internet
-        // Explorer's was
-        QColor top = kIdleTop;
-        QColor bottom = kIdleBottom;
-        top.setAlpha(110);
-        bottom.setAlpha(90);
-        fill.setColorAt(0.0, top);
-        fill.setColorAt(1.0, bottom);
+        fill.setColorAt(0.0, kIdleTop);
+        fill.setColorAt(0.5, QColor(223, 237, 249, 200));
+        fill.setColorAt(0.52, QColor(178, 204, 227, 200));
+        fill.setColorAt(1.0, kIdleBottom);
     }
-    painter.fillPath(tabShape(r), fill);
-    QColor border = hot ? kHotBorder : kIdleBorder;
-    if (!hot)
-        border.setAlpha(110);
-    painter.setPen(QPen(border, 1));
-    painter.drawPath(tabOutline(r));
+    painter.setBrush(fill);
+    painter.setPen(QPen(hot ? kHotBorder : kIdleBorder, 1));
+    painter.drawRoundedRect(r, kRadius, kRadius);
 
-    const QPointF c = r.center() + QPointF(0, 0.5);
+    const QPointF c = r.center() + QPointF(0, m_pressedNew ? 1 : 0);
     painter.setPen(QPen(QColor(0x2E, 0x2E, 0x2E, hot ? 255 : 210), 1.6, Qt::SolidLine,
                         Qt::FlatCap));
     painter.drawLine(QPointF(c.x() - 4, c.y()), QPointF(c.x() + 4, c.y()));
@@ -454,6 +474,14 @@ void TabStrip::paintEvent(QPaintEvent *)
     QPainter painter(this);
     painter.setClipRect(QRect(kLeftMargin, 0, available() + 1, kHeight));
 
+    // A tab on its way in tints the whole strip, so the landing strip is
+    // obvious from anywhere in the window, not only at the insertion gap
+    if (m_insertAt >= 0) {
+        QColor wash = kHotBorder;
+        wash.setAlpha(28);
+        painter.fillRect(QRect(0, 0, width(), kHeight), wash);
+    }
+
     // Right to left, so each tab's left edge lies over its neighbour's right
     for (int i = m_tabs.size() - 1; i >= 0; --i) {
         if (i == m_current)
@@ -463,8 +491,71 @@ void TabStrip::paintEvent(QPaintEvent *)
     if (m_current >= 0)
         paintTab(painter, m_current, tabRect(m_current));
 
-    // The gap another window's tab would drop into, in the hot outline's blue
+    // Tabs a merge just brought in, outlined while the eye is directed
+    if (m_flashFirst >= 0) {
+        painter.save();
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        QColor flashBorder = kHotBorder;
+        flashBorder.setAlpha(235);
+        painter.setPen(QPen(flashBorder, 2));
+        painter.setBrush(Qt::NoBrush);
+        for (int i = m_flashFirst; i <= m_flashLast; ++i) {
+            QPainterPath path;
+            path.addRoundedRect(QRectF(tabRect(i)).adjusted(-1, -1, 1, 1),
+                                kRadius + 1, kRadius + 1);
+            painter.drawPath(path);
+        }
+        painter.restore();
+    }
+
+    // The gap another window's tab would drop into, in the hot outline's blue:
+    // a ghost tab wearing the dragged tab's own name where it will land,
+    // breathing gently so it reads as "here", with the insertion line on
+    // its leading edge
     if (m_insertAt >= 0) {
+        const QRect ghost(kLeftMargin + m_insertAt * tabWidth() - m_scroll,
+                          kInactiveTop, tabWidth() - kTabGap, kHeight - kInactiveTop);
+        if (ghost.right() > kLeftMargin && ghost.left() < kLeftMargin + available()) {
+            const QRectF r = QRectF(ghost).adjusted(0.5, 0.5, -0.5, -0.5);
+            QPainterPath path;
+            path.addRoundedRect(r, kRadius, kRadius);
+
+            QLinearGradient fill(r.topLeft(), r.bottomLeft());
+            const int alpha = m_pulseOn ? 165 : 110;
+            QColor top = kHotTop;
+            top.setAlpha(alpha);
+            QColor mid = kHotMid;
+            mid.setAlpha(alpha);
+            QColor bottom = kHotBottom;
+            bottom.setAlpha(alpha);
+            fill.setColorAt(0.0, top);
+            fill.setColorAt(0.5, mid);
+            fill.setColorAt(1.0, bottom);
+            painter.fillPath(path, fill);
+            painter.setPen(QPen(kHotBorder, 1.5));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawPath(path);
+
+            // The dragged tab's name, so it is plain whose tab is landing
+            const QRect textRect = ghost.adjusted(kPadding + 2, 0, -kPadding, 0);
+            if (textRect.width() > 4) {
+                painter.setPen(kText);
+                if (!m_dragLabel.isEmpty()) {
+                    const QString text = fontMetrics().elidedText(
+                        m_dragLabel, Qt::ElideRight, textRect.width());
+                    painter.drawText(textRect,
+                                     Qt::AlignVCenter | Qt::AlignCenter | Qt::TextSingleLine,
+                                     text);
+                } else {
+                    // No name came with the drag: the plus says "a tab lands here"
+                    const QPointF c = textRect.center();
+                    painter.setPen(QPen(kText, 1.6, Qt::SolidLine, Qt::FlatCap));
+                    painter.drawLine(QPointF(c.x() - 4, c.y()), QPointF(c.x() + 4, c.y()));
+                    painter.drawLine(QPointF(c.x(), c.y() - 4), QPointF(c.x(), c.y() + 4));
+                }
+            }
+        }
+
         const int x = qBound(kLeftMargin, kLeftMargin + m_insertAt * tabWidth() - m_scroll
                                               - kTabGap / 2 - 1,
                              kLeftMargin + available() - 2);
@@ -479,7 +570,6 @@ void TabStrip::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
     ensureVisible(m_current);
-    Q_EMIT currentTabMoved();
 }
 
 bool TabStrip::event(QEvent *event)
@@ -531,7 +621,12 @@ void TabStrip::mousePressEvent(QMouseEvent *event)
             Q_EMIT closeRequested(index);
             event->accept();
         } else {
-            event->ignore();
+            // The empty glass is a grip: middle-dragging it moves the
+            // window, as holding a title bar would, instead of the
+            // autoscroll a scrollable area would answer with
+            if (QWindow *handle = windowHandle())
+                handle->startSystemMove();
+            event->accept();
         }
         return;
     }
@@ -567,7 +662,6 @@ void TabStrip::mousePressEvent(QMouseEvent *event)
         ensureVisible(index);
         update();
         Q_EMIT tabClicked(index);
-        Q_EMIT currentTabMoved();
     }
     m_pressIndex = index;
     m_pressPos = pos;
@@ -588,17 +682,19 @@ void TabStrip::mouseMoveEvent(QMouseEvent *event)
             // Where the pointer holds the tab, which stays under it from here on
             const QPoint grab(m_dragOffset, m_pressPos.y());
 
-            // The only tab is the window's handle, as in Windows 11, carrying
-            // the whole window along and into another one's row
-            if (m_tabs.size() == 1) {
-                const QPoint press = m_pressPos;
-                endDrag();
-                Q_EMIT windowDragRequested(press);
-                return;
-            }
-
-            // Far enough off the strip, the tab comes away as a window
-            if (pos.y() < -kTearDistance || pos.y() > height() + kTearDistance) {
+            // Dragging along the strip reorders the tab where it lies.
+            // Dragging it out of the strip in any direction — up, down or
+            // past either end — brings it away at once, to be carried to
+            // another window and merged there; letting go back on a strip
+            // puts it where it was released. The only tab included, with
+            // no sideways window-drag special case racing it: pulled out
+            // of the strip it travels as a tab alone like any other, and
+            // dragged sideways it simply stays, having nowhere to reorder
+            // to. (The press already made the grabbed tab the current
+            // one, so this is every tab, open or not)
+            const bool outsideStrip = pos.x() < 0 || pos.x() >= width()
+                || pos.y() < 0 || pos.y() >= height();
+            if (outsideStrip) {
                 const int index = m_pressIndex;
                 endDrag();
                 Q_EMIT tearOffRequested(index, grab);
@@ -617,7 +713,6 @@ void TabStrip::mouseMoveEvent(QMouseEvent *event)
                 Q_EMIT tabMoved(from, slot);
             }
             update();
-            Q_EMIT currentTabMoved();
             return;
         }
     }
@@ -688,7 +783,6 @@ void TabStrip::wheelEvent(QWheelEvent *event)
     clampScroll();
     updateHover(event->position().toPoint());
     update();
-    Q_EMIT currentTabMoved();
     event->accept();
 }
 
@@ -704,6 +798,10 @@ void TabStrip::contextMenuEvent(QContextMenuEvent *event)
 void TabStrip::dragEnterEvent(QDragEnterEvent *event)
 {
     const QMimeData *data = event->mimeData();
+    if (data->hasFormat(tabMimeType())) {
+        // The ghost takes the dragged tab's name
+        m_dragLabel = dragLabel(data);
+    }
     if (data->hasUrls() || data->hasFormat(tabMimeType()))
         event->acceptProposedAction();
     else
@@ -719,6 +817,15 @@ void TabStrip::dragMoveEvent(QDragMoveEvent *event)
             m_insertAt = at;
             update();
         }
+        const QString label = dragLabel(event->mimeData());
+        if (label != m_dragLabel) {
+            m_dragLabel = label;
+            update();
+        }
+        if (!m_raiseTimer.isActive())
+            m_raiseTimer.start();
+        if (!m_pulseTimer.isActive())
+            m_pulseTimer.start();
         event->setDropAction(Qt::MoveAction);
         event->accept();
         return;
@@ -743,8 +850,11 @@ void TabStrip::dragMoveEvent(QDragMoveEvent *event)
 void TabStrip::dragLeaveEvent(QDragLeaveEvent *event)
 {
     m_dropSwitch.stop();
+    m_raiseTimer.stop();
+    m_pulseTimer.stop();
     m_dropIndex = -1;
     m_insertAt = -1;
+    m_dragLabel.clear();
     m_hover = -1;
     update();
     QWidget::dragLeaveEvent(event);
@@ -753,9 +863,12 @@ void TabStrip::dragLeaveEvent(QDragLeaveEvent *event)
 void TabStrip::dropEvent(QDropEvent *event)
 {
     m_dropSwitch.stop();
+    m_raiseTimer.stop();
     if (event->mimeData()->hasFormat(tabMimeType())) {
         const int at = insertionAt(qRound(event->position().x()));
         m_insertAt = -1;
+        m_pulseTimer.stop();
+        m_dragLabel.clear();
         update();
         Q_EMIT tabWindowDropped(event, at);
         return;
@@ -780,6 +893,5 @@ void TabStrip::endDrag()
     if (wasDragging) {
         ensureVisible(m_current);
         update();
-        Q_EMIT currentTabMoved();
     }
 }

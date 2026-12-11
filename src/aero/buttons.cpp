@@ -6,6 +6,7 @@
 
 #include <QPainter>
 #include <QPixmap>
+#include <QStyleOptionToolButton>
 
 namespace Aero {
 
@@ -30,7 +31,8 @@ MenuButton::MenuButton(const QString &text, QWidget *parent)
 {
     setText(text);
     setPopupMode(QToolButton::InstantPopup);
-    setToolButtonStyle(Qt::ToolButtonTextOnly);
+    setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    setIconSize(QSize(16, 16));
     setCursor(Qt::PointingHandCursor);
     setStyleSheet(QStringLiteral("QToolButton { border: none; background: transparent; }"));
     setPointSize(this, 9);
@@ -58,11 +60,24 @@ void MenuButton::setShowArrow(bool show)
 QSize MenuButton::sizeHint() const
 {
     const QFontMetrics metrics(font());
+    const QString label = commandLabel();
     const int arrowWidth = m_showArrow ? kSpacing + kArrowWidth : 0;
-    const int width = kPadding + metrics.horizontalAdvance(text()) + arrowWidth + kPadding;
+    const int iconWidth = commandIconWidth();
+    const int gap = iconWidth > 0 && !label.isEmpty() ? kSpacing : 0;
+    const int width = 2 * kPadding + iconWidth + gap + metrics.horizontalAdvance(label) + arrowWidth;
     // Never shorter than the hover pill, or the painter clips it
     const int height = qMax(metrics.height() + 4, kPillHeight);
     return QSize(width, height);
+}
+
+QString MenuButton::commandLabel() const
+{
+    return toolButtonStyle() == Qt::ToolButtonIconOnly ? QString() : text();
+}
+
+int MenuButton::commandIconWidth() const
+{
+    return toolButtonStyle() == Qt::ToolButtonTextOnly || icon().isNull() ? 0 : iconSize().width();
 }
 
 void MenuButton::enterEvent(QEnterEvent *e)
@@ -84,8 +99,8 @@ void MenuButton::paintEvent(QPaintEvent *)
     // Painted rather than left to a stylesheet hover rule, this class never
     // chaining to the base paintEvent, and isDown stays true for as long as an
     // InstantPopup button's menu is open
-    if (isDown() || underMouse()) {
-        const QPixmap pill = art(isDown() ? pressedArt() : hoverArt());
+    if (isEnabled() && (isDown() || isChecked() || underMouse())) {
+        const QPixmap pill = art(isDown() || isChecked() ? pressedArt() : hoverArt());
         // At its own height and centred, since stretching softens the corners
         if (!pill.isNull()) {
             const QRect pillRect(0, (height() - pill.height()) / 2, width(), pill.height());
@@ -93,18 +108,38 @@ void MenuButton::paintEvent(QPaintEvent *)
         }
     }
 
+    const QString label = commandLabel();
+    const int iconWidth = commandIconWidth();
+    int textLeft = qMax(0, kPadding + (width() - sizeHint().width()) / 2);
+    const bool enabled = isEnabled();
+    if (iconWidth > 0) {
+        const QSize size = iconSize();
+        icon().paint(&p, QRect(textLeft, (height() - size.height()) / 2,
+                               iconWidth, size.height()),
+                     Qt::AlignCenter, enabled ? QIcon::Normal : QIcon::Disabled);
+        textLeft += iconWidth + (label.isEmpty() ? 0 : kSpacing);
+    }
+
+    const QColor color = enabled ? m_normal : palette().color(QPalette::Disabled, QPalette::ButtonText);
     p.setFont(font());
-    p.setPen(m_normal);
-    const int textWidth = QFontMetrics(font()).horizontalAdvance(text());
-    p.drawText(QRect(kPadding, 0, textWidth, height()),
-               Qt::AlignLeft | Qt::AlignVCenter, text());
+    p.setPen(color);
+    const int textWidth = QFontMetrics(font()).horizontalAdvance(label);
+    p.drawText(QRect(textLeft, 0, textWidth, height()),
+               Qt::AlignLeft | Qt::AlignVCenter, label);
+
+    QStyleOptionToolButton option;
+    initStyleOption(&option);
+    if (hasFocus() && option.state.testFlag(QStyle::State_KeyboardFocusChange)) {
+        p.setPen(QPen(color, 1, Qt::DotLine));
+        p.drawRoundedRect(rect().adjusted(2, 2, -3, -3), 2, 2);
+    }
 
     if (!m_showArrow)
         return;
 
-    const QPixmap arrow = arrowPixmap(Qt::DownArrow, m_normal, kArrowWidth);
+    const QPixmap arrow = arrowPixmap(Qt::DownArrow, color, kArrowWidth);
     const QSizeF arrowSize = arrow.deviceIndependentSize();
-    const qreal arrowX = kPadding + textWidth + kSpacing;
+    const qreal arrowX = textLeft + textWidth + kSpacing;
     const qreal arrowY = (height() - arrowSize.height()) / 2.0 + 1;
     p.drawPixmap(QPointF(arrowX, arrowY), arrow);
 }

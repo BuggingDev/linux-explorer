@@ -9,6 +9,7 @@
 #include "MenuEntries.h"
 #include "DetailsPane.h"
 #include "DirectoryModel.h"
+#include "DiskUsageDialog.h"
 #include "DriveLabel.h"
 #include "AboutDialog.h"
 #include "Archives.h"
@@ -33,6 +34,7 @@
 #include "aero/artwork.h"
 
 #include <KDirModel>
+#include <KConfigGroup>
 #include <KFileItemActions>
 #include <KFileItemListProperties>
 #include <KFilePlacesModel>
@@ -43,6 +45,7 @@
 #include <KProtocolInfo>
 #include <KWindowSystem>
 #include <KMessageWidget>
+#include <KSharedConfig>
 
 #include <AeroQt/insetwindow.h>
 #include <AeroQt/navbuttons.h>
@@ -50,9 +53,15 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
+#include <QClipboard>
 #include <QCloseEvent>
 #include <QCompleter>
 #include <QCursor>
+#include <QDBusConnection>
+#include <QDBusConnectionInterface>
+#include <QDBusInterface>
+#include <QDBusReply>
+#include <QEventLoop>
 #include <QDataStream>
 #include <QDir>
 #include <QDrag>
@@ -64,6 +73,8 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
@@ -74,15 +85,20 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPixmap>
 #include <QProgressBar>
 #include <QPropertyAnimation>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QResource>
 #include <QResizeEvent>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
+#include <QStringListModel>
 #include <QStatusBar>
+#include <QStyle>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -94,8 +110,8 @@ namespace {
 // The gap Win7 leaves between the navigation pane and the file list
 constexpr int kListLeftMargin = 8;
 
-// The width of the search box
-constexpr int kSearchBoxWidth = 240;
+constexpr int kMinSearchBoxWidth = 160;
+constexpr int kMaxSearchBoxWidth = 300;
 
 // Long enough that ordinary local folders never show the placeholder at all
 constexpr int kLoadingPlaceholderDelay = 400;
@@ -136,22 +152,92 @@ constexpr int kDropMeasureMs = 2000;
 constexpr int kMaxFrameSide = 40;
 constexpr int kMaxFrameTop = 80;
 
-// The frame line under the selected tab, painted over in the tab's own colours
-// so the tab runs on into the command bar as Windows 7's tabs run into the page
-class TabJoin : public QWidget {
+bool useIntegratedCaption()
+{
+    const KConfigGroup decoration(KSharedConfig::openConfig(QStringLiteral("kwinrc")),
+                                  QStringLiteral("org.kde.kdecoration2"));
+    if (decoration.readEntry("library", QString()) != QLatin1String("org.smod.smod"))
+        return false;
+
+    const auto config = KSharedConfig::openConfig(QStringLiteral("smodrc"));
+    for (int index = 0; ; ++index) {
+        const QString name = QStringLiteral("Windeco Exception %1").arg(index);
+        if (!config->hasGroup(name))
+            break;
+        const KConfigGroup exception(config, name);
+        if (!exception.readEntry("Enabled", true)
+            || exception.readEntry("ExceptionType", 0) != 0)
+            continue;
+        const QRegularExpression pattern(exception.readEntry("ExceptionPattern", QString()));
+        if (!pattern.pattern().isEmpty() && pattern.match(QStringLiteral("explorer")).hasMatch())
+            return exception.readEntry("HideTitleBar", false);
+    }
+    return false;
+}
+
+class CaptionButton : public QAbstractButton {
 public:
-    using QWidget::QWidget;
+    CaptionButton(const QString &name, const QString &label, QWidget *parent)
+        : QAbstractButton(parent), m_name(name)
+    {
+        setAccessibleName(label);
+        setToolTip(label);
+        setFocusPolicy(Qt::NoFocus);
+        setFixedSize(name == QLatin1String("close") ? 49 : name == QLatin1String("maximize") ? 27 : 29, 20);
+        setMouseTracking(true);
+    }
 
 protected:
     void paintEvent(QPaintEvent *) override
     {
         QPainter painter(this);
-        painter.fillRect(rect(), TabStrip::selectedFill());
-        painter.setPen(TabStrip::selectedBorder());
-        painter.drawLine(0, 0, 0, height() - 1);
-        painter.drawLine(width() - 1, 0, width() - 1, height() - 1);
+        const QString active = window()->isActiveWindow() ? QStringLiteral("focused") : QStringLiteral("unfocused");
+        const QString state = isDown() ? QStringLiteral("active")
+                              : underMouse() ? QStringLiteral("hover") : QStringLiteral("normal");
+        const QString base = QStringLiteral(":/decoration/");
+        const QPixmap background(base + QStringLiteral("button/") + active + QLatin1Char('/')
+                                 + m_name + QLatin1Char('/') + state);
+        if (background.isNull()) {
+            QStyle::StandardPixmap fallback = QStyle::SP_TitleBarMinButton;
+            if (m_name == QLatin1String("maximize"))
+                fallback = window()->isMaximized() ? QStyle::SP_TitleBarNormalButton : QStyle::SP_TitleBarMaxButton;
+            else if (m_name == QLatin1String("close"))
+                fallback = QStyle::SP_TitleBarCloseButton;
+            style()->standardIcon(fallback).paint(&painter, rect());
+            return;
+        }
+        painter.drawPixmap(rect(), background);
+        QString glyphName = m_name;
+        if (m_name == QLatin1String("maximize") && window()->isMaximized())
+            glyphName = QStringLiteral("restore");
+        const QPixmap glyph(base + QStringLiteral("glyphs/") + glyphName + QLatin1Char('/') + state);
+        const QSize size = glyph.deviceIndependentSize().toSize();
+        painter.drawPixmap(QPoint((width() - size.width()) / 2, (height() - size.height()) / 2), glyph);
     }
+
+    void enterEvent(QEnterEvent *event) override { QAbstractButton::enterEvent(event); update(); }
+    void leaveEvent(QEvent *event) override { QAbstractButton::leaveEvent(event); update(); }
+
+private:
+    QString m_name;
 };
+
+Aero::MenuButton *commandButton(QAction *action, Qt::ToolButtonStyle style)
+{
+    auto *button = new Aero::MenuButton(action->text());
+    button->setDefaultAction(action);
+    button->setAccessibleName(action->text());
+    button->setToolButtonStyle(style);
+    button->setShowArrow(false);
+    return button;
+}
+
+void clearHeaderMenu(QMenu &menu)
+{
+    // QMenu::clear removes submenu entries but leaves the child QMenus alive.
+    qDeleteAll(menu.findChildren<QMenu *>(QString(), Qt::FindDirectChildrenOnly));
+    menu.clear();
+}
 
 // In creation order, and owning nothing, windows deleting themselves on close
 QList<MainWindow *> g_windows;
@@ -589,8 +675,6 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
         "/usr/share/sounds/Windows 7/og/Windows Navigation Start.wav"));
     m_navSound.setVolume(1.0f);
 
-    buildNavigationBar();
-
     auto *central = new QWidget;
     // ID scoped, a declaration only sheet matching everything and dragging
     // every descendant, scroll bars included, into the stylesheet engine
@@ -604,8 +688,10 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     // Before the actions and the command bar, which both refer to the file view
     QWidget *body = buildBody();
     buildActions();
+    buildNavigationBar();
 
     m_commandBar = buildCommandBar();
+    m_commandBar->installEventFilter(this);
     root->addWidget(m_commandBar);
     root->addWidget(buildSearchAgainBar());
     root->addWidget(buildNotificationBar());
@@ -617,7 +703,7 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     setCentralWidget(central);
     statusBar()->hide();
 
-    // Hidden until Alt is pressed, unless the setting says otherwise
+    // The Layout menu and Folder Options control the classic menu bar.
     buildMenuBar();
     menuBar()->setVisible(Settings::alwaysShowMenus());
 
@@ -627,10 +713,10 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     setAttribute(Qt::WA_NoSystemBackground, true);
     Aero::makeInsetWindow(this, central, m_navBar, nullptr);
 
-    // Over the frame the inset call paints, so a child of the window itself
-    m_tabJoin = new TabJoin(this);
-    m_tabJoin->setAttribute(Qt::WA_TransparentForMouseEvents);
-    m_tabJoin->hide();
+    m_navigationJoin = new QWidget(this);
+    m_navigationJoin->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_navigationJoin->setStyleSheet(QStringLiteral("background: #e3edf7;"));
+    m_navigationJoin->hide();
     m_navBar->installEventFilter(this);
 
     connect(m_tabStrip, &TabStrip::tabClicked, this, &MainWindow::switchToTab);
@@ -638,7 +724,6 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     connect(m_tabStrip, &TabStrip::newTabRequested, this, &MainWindow::newTab);
     connect(m_tabStrip, &TabStrip::contextMenuRequested,
             this, &MainWindow::showTabContextMenu);
-    connect(m_tabStrip, &TabStrip::currentTabMoved, this, &MainWindow::layoutTabJoin);
     connect(m_tabStrip, &TabStrip::tabMoved, this, [this](int from, int to) {
         // The strip has already moved its own entry and selected the tab
         m_tabs.move(from, to);
@@ -655,6 +740,21 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
         followPointer(m_tabStrip, m_tabStrip->mapTo(this, pressPos));
     });
     connect(m_tabStrip, &TabStrip::tabWindowDropped, this, [this](QDropEvent *event, int at) {
+        // A tab travelling on its own lands as itself, no window made or
+        // closed for it in between; dropped back here it simply goes in
+        // where it was let go, reordering as it returns
+        TabState state;
+        if (stateFromTabDrag(event->mimeData(), &state)) {
+            if (MainWindow *src = windowFromTabDrag(event->mimeData()))
+                src->m_tabDragConsumed = true;
+            insertTab(at, state, true);
+            if (m_tabStrip)
+                m_tabStrip->flashRange(at, at);
+            event->setDropAction(Qt::MoveAction);
+            event->accept();
+            return;
+        }
+
         MainWindow *source = windowFromTabDrag(event->mimeData());
         if (!source || source == this) {
             event->ignore();
@@ -813,6 +913,9 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
         else
             m_actUndo->setText(text);
     });
+    // Let FileOps discard its cached clipboard state before refreshing Paste.
+    connect(qApp->clipboard(), &QClipboard::dataChanged, this, &MainWindow::updateActionStates,
+            Qt::QueuedConnection);
 
     const QByteArray geometry = Settings::windowGeometry();
     if (!geometry.isEmpty())
@@ -1012,6 +1115,14 @@ void MainWindow::buildActions()
                                       &MainWindow::showMountDialog);
     m_actMapDrive = windowAction(tr("Map network drive..."),
                                  &MainWindow::showMapDriveDialog);
+    m_actSystemProperties = windowAction(tr("System properties"), [this] {
+        if (Settings::appMode() == Settings::AppMode::ExplorerOnly) {
+            openSystemApplication({QStringLiteral("org.kde.kinfocenter")});
+            return;
+        }
+        const QString page = ControlPanel::PageRegistry::pathFor(ControlPanel::PageId::System);
+        navigateTo(Locations::controlPanel(page));
+    });
     m_actExtract = windowAction(tr("Extract All..."), &MainWindow::extractSelection);
     m_actOptions = windowAction(tr("Folder and search options"), [this] {
         showOptionsDialog(OptionsDialog::Tab::General);
@@ -1026,6 +1137,25 @@ void MainWindow::buildActions()
             m_previewPane->setItems(selectedItems());
     }, QKeySequence(Qt::ALT | Qt::Key_P));
     m_actPreviewPane->setCheckable(true);
+
+    m_actDetailsPane = windowAction(tr("Details pane"), [this](bool on) {
+        m_details->setVisible(on && !isControlPanelView());
+    });
+    m_actDetailsPane->setCheckable(true);
+    m_actDetailsPane->setChecked(true);
+
+    m_actShare = fileAction(tr("Share with"), [this] {
+        const QList<KFileItem> items = selectedItems();
+        if (items.isEmpty())
+            return;
+        QMenu menu(this);
+        m_itemActions->setItemListProperties(KFileItemListProperties(KFileItemList(items)));
+        m_itemActions->addActionsTo(&menu);
+        if (menu.isEmpty())
+            m_details->showMessage(tr("No sharing services are installed."));
+        else
+            menu.exec(QCursor::pos());
+    });
 
     m_actShowHidden = windowAction(tr("Show hidden files"), [this](bool on) {
         m_model->setShowHiddenFiles(on);
@@ -1080,6 +1210,7 @@ void MainWindow::buildActions()
     const std::pair<const char *, int> sorts[] = {
         {QT_TR_NOOP("Name"),          DirectoryModel::Name},
         {QT_TR_NOOP("Date modified"), DirectoryModel::ModifiedTime},
+        {QT_TR_NOOP("Date created"),  DirectoryModel::CreationTime},
         {QT_TR_NOOP("Type"),          DirectoryModel::Type},
         {QT_TR_NOOP("Size"),          DirectoryModel::Size},
     };
@@ -1100,6 +1231,7 @@ void MainWindow::buildActions()
         {QT_TR_NOOP("(None)"),        -1},
         {QT_TR_NOOP("Name"),          DirectoryModel::Name},
         {QT_TR_NOOP("Date modified"), DirectoryModel::ModifiedTime},
+        {QT_TR_NOOP("Date created"),  DirectoryModel::CreationTime},
         {QT_TR_NOOP("Type"),          DirectoryModel::Type},
         {QT_TR_NOOP("Size"),          DirectoryModel::Size},
     };
@@ -1394,33 +1526,79 @@ void MainWindow::cyclePanes(bool forward)
 
 void MainWindow::buildNavigationBar()
 {
-    // The address row with the tab strip under it, both on the glass
     m_navBar = new QWidget;
     auto *navColumn = new QVBoxLayout(m_navBar);
     navColumn->setContentsMargins(0, 0, 0, 0);
     navColumn->setSpacing(0);
 
+    auto *tabRow = new QWidget;
+    auto *tabsLayout = new QHBoxLayout(tabRow);
+    tabsLayout->setContentsMargins(0, 0, 5, 0);
+    tabsLayout->setSpacing(0);
+    m_tabStrip = new TabStrip;
+    tabsLayout->addWidget(m_tabStrip, 1);
+    if (useIntegratedCaption()) {
+        const QString resource = QStandardPaths::locate(QStandardPaths::GenericDataLocation,
+                                                         QStringLiteral("smod/decorations/Aero.smod.rcc"));
+        if (!resource.isEmpty())
+            QResource::registerResource(resource);
+        m_captionButtons = new QWidget;
+        auto *buttons = new QHBoxLayout(m_captionButtons);
+        buttons->setContentsMargins(0, 0, 0, 0);
+        buttons->setSpacing(0);
+        auto *minimize = new CaptionButton(QStringLiteral("minimize"), tr("Minimize"), m_captionButtons);
+        auto *maximize = new CaptionButton(QStringLiteral("maximize"), tr("Maximize"), m_captionButtons);
+        auto *close = new CaptionButton(QStringLiteral("close"), tr("Close"), m_captionButtons);
+        buttons->addWidget(minimize);
+        buttons->addWidget(maximize);
+        buttons->addWidget(close);
+        connect(minimize, &QAbstractButton::clicked, this, &QWidget::showMinimized);
+        connect(maximize, &QAbstractButton::clicked, this, [this] {
+            if (isMaximized())
+                showNormal();
+            else
+                showMaximized();
+        });
+        connect(close, &QAbstractButton::clicked, this, &QWidget::close);
+        tabsLayout->addWidget(m_captionButtons, 0, Qt::AlignTop);
+    }
+    navColumn->addWidget(tabRow);
+
     auto *navRow = new QWidget;
-    navRow->setFixedHeight(34);
+    navRow->setObjectName(QStringLiteral("explorerNavigationRow"));
+    navRow->setStyleSheet(QStringLiteral(
+        "#explorerNavigationRow {"
+        " border: 1px solid rgba(93, 117, 139, 200);"
+        " border-bottom: none;"
+        " border-top-left-radius: 4px;"
+        " border-top-right-radius: 4px;"
+        " background: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+        " stop:0 rgba(251, 254, 255, 245),"
+        " stop:0.48 rgba(238, 247, 253, 240),"
+        " stop:0.55 rgba(229, 240, 250, 245),"
+        " stop:1 rgba(250, 252, 253, 255));"
+        "}"));
+    navRow->setFixedHeight(31);
     navColumn->addWidget(navRow);
     auto *layout = new QHBoxLayout(navRow);
-    layout->setContentsMargins(4, 3, 6, 3);
-    layout->setSpacing(2);
+    layout->setContentsMargins(6, 1, 8, 1);
+    layout->setSpacing(4);
+    // Both fields are 24px in a 29px row; centred, their baselines agree
+    // instead of the search box riding a few pixels high
+    layout->setAlignment(Qt::AlignVCenter);
 
-    // No background at all, the inset call marking this bar transparent so the
-    // theme paints its children against the window's glass
-    auto *navBtns = new Aero::NavButtons(m_navBar);
-    m_backBtn = navBtns->back();
-    m_forwardBtn = navBtns->forward();
-    m_backBtn->setEnabled(false);
-    m_forwardBtn->setEnabled(false);
+    auto *historyButtons = new Aero::NavButtons(navRow);
+    layout->addWidget(historyButtons);
+    m_backBtn = historyButtons->back();
+    m_forwardBtn = historyButtons->forward();
+    m_backBtn->setAccessibleName(tr("Back"));
+    m_forwardBtn->setAccessibleName(tr("Forward"));
+    m_backBtn->setToolTip(tr("Back (Alt+Left)"));
+    m_forwardBtn->setToolTip(tr("Forward (Alt+Right)"));
     connect(m_backBtn, &QPushButton::clicked, this, &MainWindow::goBack);
     connect(m_forwardBtn, &QPushButton::clicked, this, &MainWindow::goForward);
-    layout->addWidget(navBtns);
 
-    // The chrome reserves the slot and paints the arrow, and giving it a menu
-    // is what makes the button appear, it being hidden until then
-    auto *recentMenu = new QMenu(navBtns);
+    auto *recentMenu = new QMenu(historyButtons);
     connect(recentMenu, &QMenu::aboutToShow, this, [this, recentMenu] {
         recentMenu->clear();
 
@@ -1448,9 +1626,21 @@ void MainWindow::buildNavigationBar()
             });
         }
     });
-    // Taken by reference, so the menu has to be a named variable
-    navBtns->setMenu(recentMenu);
-    navBtns->menuButton()->setToolTip(tr("Recent locations"));
+    historyButtons->setMenu(recentMenu);
+    historyButtons->menuButton()->setAccessibleName(tr("Recent locations"));
+    historyButtons->menuButton()->setToolTip(tr("Recent locations"));
+
+    QPainterPath upArrow;
+    upArrow.addPolygon(QPolygonF{{5, 0}, {10, 5}, {7, 5}, {7, 10},
+                                 {3, 10}, {3, 5}, {0, 5}, {5, 0}});
+    QPushButton *upButton = Aero::NavButtons::makeOrb(upArrow, navRow);
+    upButton->setAccessibleName(m_actUp->text());
+    upButton->setToolTip(tr("Up one level (Alt+Up)"));
+    connect(upButton, &QPushButton::clicked, m_actUp, &QAction::trigger);
+    connect(m_actUp, &QAction::changed, upButton, [upButton, action = m_actUp] {
+        upButton->setEnabled(action->isEnabled());
+    });
+    layout->addWidget(upButton);
 
     // On the theme's glass texture so the box matches the search field, and
     // scoped by name so the child labels are unaffected
@@ -1472,6 +1662,21 @@ void MainWindow::buildNavigationBar()
     m_pathLayout->setContentsMargins(4, 0, 4, 0);
     m_pathLayout->setSpacing(4);
     pathBoxLayout->addWidget(crumbArea, 1);
+
+    m_actRefresh->setIcon(Aero::themeIcon({"view-refresh", "reload"}));
+    auto *refreshButton = new QToolButton;
+    refreshButton->setDefaultAction(m_actRefresh);
+    refreshButton->setAccessibleName(m_actRefresh->text());
+    refreshButton->setToolTip(tr("Refresh (F5)"));
+    refreshButton->setIconSize(QSize(16, 16));
+    refreshButton->setFixedWidth(24);
+    refreshButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+    refreshButton->setCursor(Qt::ArrowCursor);
+    refreshButton->setStyleSheet(QStringLiteral(
+        "QToolButton { border: none; border-left: 1px solid #a9b6c3; background: transparent; }"
+        "QToolButton:hover, QToolButton:focus { background: #e4eef7; }"
+        "QToolButton:pressed { background: #d6e4f0; }"));
+    pathBoxLayout->addWidget(refreshButton);
 
     // Inside the box rather than in the layout, positioned by hand and lowered
     // behind the crumbs, which have no background and read straight over it
@@ -1506,34 +1711,29 @@ void MainWindow::buildNavigationBar()
     connect(m_pathProgressFill, &QPropertyAnimation::finished,
             this, &MainWindow::stopPathProgress);
 
-    layout->addWidget(m_pathBox, 1);
-    auto *refreshButton = new QToolButton;
-    refreshButton->setIcon(Aero::themeIcon({"view-refresh", "reload"}));
-    refreshButton->setStyleSheet(
-        QStringLiteral("QToolButton { border: none;"
-                       " border-left: 1px solid rgba(121, 121, 121, 173);"
-                       " background: transparent; border-image: none; }"));
-    refreshButton->setToolTip(tr("Refresh (F5)"));
-    refreshButton->setFixedWidth(24);
-    refreshButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
-    refreshButton->setCursor(Qt::ArrowCursor);
-    pathBoxLayout->addWidget(refreshButton);
-    connect(refreshButton, &QToolButton::clicked, this, &MainWindow::refresh);
-    layout->addSpacing(2);
+    layout->addWidget(m_pathBox, 7);
+    layout->addSpacing(3);
 
     // The crumb bar is marked transparent by the inset call, so the theme gives
     // a plain text field a glass background that a border of our own would
     // override, and focus swaps to solid white since there is no glass for it
     m_searchBox = new QLineEdit;
     m_searchBox->setPlaceholderText(tr("Search"));
-    m_searchBox->setFixedWidth(kSearchBoxWidth);
+    m_searchBox->setMinimumWidth(kMinSearchBoxWidth);
+    m_searchBox->setMaximumWidth(kMaxSearchBoxWidth);
     m_searchBox->setFixedHeight(24);
     m_searchBox->setClearButtonEnabled(false);
     // The Win7 glyph comes first, with the standard name as the fallback
     m_searchBox->addAction(Aero::themeIcon({"gtk-search", "system-search"}),
                            QLineEdit::TrailingPosition);
     m_searchBox->setToolTip(tr("Filters this folder as you type. Press Enter to "
-                               "search subfolders as well."));
+                               "search subfolders as well. Filters: kind:image, "
+                               "ext:pdf, size:>10MB, date:week."));
+    m_searchHistory = new QStringListModel(Settings::recentSearches(), this);
+    auto *completer = new QCompleter(m_searchHistory, this);
+    completer->setCaseSensitivity(Qt::CaseInsensitive);
+    completer->setCompletionMode(QCompleter::PopupCompletion);
+    m_searchBox->setCompleter(completer);
 
     // Italic only while the placeholder shows
     connect(m_searchBox, &QLineEdit::textChanged, m_searchBox,
@@ -1561,16 +1761,23 @@ void MainWindow::buildNavigationBar()
     });
 
     connect(m_searchBox, &QLineEdit::textChanged, this, [this](const QString &text) {
-        m_model->setNameFilter(text);
+        // The filter words narrow the listing on their own attributes, the
+        // remaining words doing the name match, inside search results too
+        const SearchQuery query = SearchQueryParser::parse(text);
+        m_model->setNameFilter(query.term);
+        if (query.hasFilters()) {
+            m_model->setItemFilter([query](const KFileItem &item) {
+                return query.matches(item);
+            });
+        } else if (!Locations::isSearch(currentUrl())) {
+            m_model->setItemFilter({});
+        }
         updateDetailsPane();
         updateListMessage();
     });
     connect(m_searchBox, &QLineEdit::returnPressed, this, &MainWindow::startSearch);
 
-    layout->addWidget(m_searchBox);
-
-    m_tabStrip = new TabStrip;
-    navColumn->addWidget(m_tabStrip);
+    layout->addWidget(m_searchBox, 3);
 }
 
 void MainWindow::finishPathProgress()
@@ -1639,6 +1846,7 @@ void MainWindow::setControlPanelLayout(bool controlPanel)
     m_commandBar->setVisible(!controlPanel);
     m_places->setVisible(!controlPanel && m_navigationPaneWasShown);
     m_details->setVisible(!controlPanel && m_detailsPaneWasShown);
+    m_actDetailsPane->setChecked(!m_details->isHidden());
     m_previewPane->setVisible(!controlPanel && m_actPreviewPane->isChecked());
 
     // Explorer's application icon is the file manager's, so the Control Panel
@@ -1794,7 +2002,17 @@ void MainWindow::setCrumbTrail(const QUrl &url)
     const auto addArrow = [this](const QUrl &parent) {
         const QColor arrowColor = Aero::Palette::rgb(Aero::Palette::CrumbArrow);
         auto *arrow = new Aero::LinkLabel;
-        arrow->setPixmap(Aero::arrowPixmap(Qt::RightArrow, arrowColor, 6));
+        // Win7's separator is the double chevron, drawn here as the same
+        // single arrow twice, overlapping; it is also the dropdown the
+        // click below opens
+        const QPixmap single = Aero::arrowPixmap(Qt::RightArrow, arrowColor, 6);
+        QPixmap chevrons(single.width() * 2 - 2, single.height());
+        chevrons.fill(Qt::transparent);
+        QPainter painter(&chevrons);
+        painter.drawPixmap(0, 0, single);
+        painter.drawPixmap(single.width() - 2, 0, single);
+        painter.end();
+        arrow->setPixmap(chevrons);
         m_crumbArrows.insert(arrow, parent);
         connect(arrow, &Aero::LinkLabel::clicked, this,
                 [this, arrow] { showCrumbMenu(arrow); });
@@ -1934,145 +2152,129 @@ void MainWindow::showCrumbMenu(QLabel *arrow)
 QWidget *MainWindow::buildCommandBar()
 {
     Aero::Strip *bar = Aero::commandBar(Explorer::Art::CommandBar);
-    m_commandLayout = bar->row();
+    QHBoxLayout *row = bar->row();
+    row->setSpacing(3);
 
-    auto *organize = new Aero::MenuButton(tr("Organize"));
-    auto *menu = new QMenu(organize);
-    menu->addAction(m_actCut);
-    menu->addAction(m_actCopy);
-    menu->addAction(m_actPaste);
-    menu->addSeparator();
-    menu->addAction(m_actUndo);
-    menu->addSeparator();
-    menu->addAction(m_actRename);
-    menu->addAction(m_actDelete);
-    menu->addAction(m_actEmptyTrash);
-    menu->addSeparator();
-    menu->addAction(m_actSelectAll);
-    menu->addAction(m_actInvertSelection);
-    menu->addSeparator();
+    auto *organizeButton = new Aero::MenuButton(tr("Organize"));
+    auto *organizeMenu = new QMenu(organizeButton);
+    organizeButton->setMenu(organizeMenu);
+    row->addWidget(organizeButton);
 
-    QMenu *layout = menu->addMenu(tr("Layout"));
-    auto *menuBarAction = layout->addAction(tr("Menu bar"));
-    menuBarAction->setCheckable(true);
-    connect(menuBarAction, &QAction::toggled, this,
-            [this](bool on) { menuBar()->setVisible(on); });
-    layout->addAction(m_actPreviewPane);
-    auto *navPaneAction = layout->addAction(tr("Navigation pane"));
-    navPaneAction->setCheckable(true);
-    navPaneAction->setChecked(true);
-    connect(navPaneAction, &QAction::toggled, this,
-            [this](bool on) { m_places->setVisible(on); });
-    auto *detailsPaneAction = layout->addAction(tr("Details pane"));
-    detailsPaneAction->setCheckable(true);
-    detailsPaneAction->setChecked(true);
-    connect(detailsPaneAction, &QAction::toggled, this,
-            [this](bool on) { m_details->setVisible(on); });
-    connect(layout, &QMenu::aboutToShow, this,
-            [this, menuBarAction, navPaneAction, detailsPaneAction] {
-        menuBarAction->setChecked(menuBar()->isVisible());
-        navPaneAction->setChecked(m_places->isVisible());
-        detailsPaneAction->setChecked(m_details->isVisible());
-    });
+    m_computerCommands = new QWidget;
+    auto *computerRow = new QHBoxLayout(m_computerCommands);
+    computerRow->setContentsMargins(0, 0, 0, 0);
+    computerRow->setSpacing(3);
+    computerRow->addWidget(commandButton(m_actSystemProperties, Qt::ToolButtonTextOnly));
+    computerRow->addWidget(commandButton(m_actMapDrive, Qt::ToolButtonTextOnly));
+    row->addWidget(m_computerCommands);
 
-    // A command rather than a submenu, some settings being radio choices, two
-    // depending on each other, and none taking effect until the user says so
-    menu->addAction(m_actOptions);
-
-    menu->addSeparator();
-    menu->addAction(m_actProperties);
-    menu->addAction(m_actClose);
-    organize->setMenu(menu);
-    m_commandLayout->addWidget(organize);
+    m_fileCommands = new QWidget;
+    auto *fileRow = new QHBoxLayout(m_fileCommands);
+    fileRow->setContentsMargins(0, 0, 0, 0);
+    fileRow->setSpacing(1);
+    row->addWidget(m_fileCommands);
 
     auto *newButton = new Aero::MenuButton(tr("New"));
-    auto *newMenu = new QMenu(newButton);
-    newMenu->addAction(m_newFileMenu);
-    connect(newMenu, &QMenu::aboutToShow, this, [this] {
+    newButton->setMenu(m_newFileMenu->menu());
+    connect(m_newFileMenu->menu(), &QMenu::aboutToShow, this, [this] {
         m_newFileMenu->setWorkingDirectory(operationFolder());
         m_newFileMenu->checkUpToDate();
     });
-    newButton->setMenu(newMenu);
-    m_commandLayout->addWidget(newButton);
+    fileRow->addWidget(newButton);
+    fileRow->addSpacing(3);
     m_newButton = newButton;
 
-    // Win7 puts this on the bar itself rather than only inside the New menu
-    auto *newFolder = new Aero::MenuButton(tr("New folder"));
-    newFolder->setShowArrow(false);
-    connect(newFolder, &QToolButton::clicked, this, &MainWindow::createNewFolder);
-    m_commandLayout->addWidget(newFolder);
-    m_newFolderButton = newFolder;
+    m_actCut->setIcon(Aero::themeIcon({"edit-cut"}));
+    m_actCopy->setIcon(Aero::themeIcon({"edit-copy"}));
+    m_actPaste->setIcon(Aero::themeIcon({"edit-paste"}));
+    m_actRename->setIcon(Aero::themeIcon({"document-edit", "edit-rename"}));
+    m_actShare->setIcon(Aero::themeIcon({"document-share", "emblem-shared"}));
+    m_actDelete->setIcon(Aero::themeIcon({"edit-delete", "user-trash"}));
+    for (QAction *action : {m_actCut, m_actCopy, m_actPaste, m_actRename,
+                            m_actShare, m_actDelete}) {
+        Aero::MenuButton *button = commandButton(action, Qt::ToolButtonIconOnly);
+        fileRow->addWidget(button);
+    }
 
-    m_commandLayout->addStretch(1);
+    row->addStretch(1);
 
-    // Shares the view menu's actions, so the two cannot drift apart
-    const QIcon viewIcon =
-        Aero::themeIcon({"view-list-details", "view-list-text", "view-choose"});
-    QToolButton *viewButton = Aero::commandBarButton(viewIcon, tr("Change your view"));
-    viewButton->setPopupMode(QToolButton::InstantPopup);
+    auto *sortButton = new Aero::MenuButton(tr("Sort"));
+    sortButton->setIcon(Aero::themeIcon({"view-sort-ascending", "view-sort"}));
+    auto *sortMenu = new QMenu(sortButton);
+    connect(sortMenu, &QMenu::aboutToShow, this, [this, sortMenu] {
+        clearHeaderMenu(*sortMenu);
+        buildSortMenu(*sortMenu);
+        if (!isComputerView()) {
+            sortMenu->addSeparator();
+            QMenu *group = sortMenu->addMenu(tr("Group by"));
+            group->addActions(m_groupGroup->actions());
+        }
+    });
+    sortButton->setMenu(sortMenu);
+    row->addWidget(sortButton);
+
+    auto *viewButton = new Aero::MenuButton(tr("View"));
+    viewButton->setIcon(Aero::themeIcon({"view-list-details", "view-list-text"}));
     auto *viewMenu = new QMenu(viewButton);
-    for (QAction *action : m_viewModeGroup->actions())
-        viewMenu->addAction(action);
+    viewMenu->addActions(m_viewModeGroup->actions());
     viewButton->setMenu(viewMenu);
-    m_commandLayout->addWidget(viewButton);
+    row->addWidget(viewButton);
 
-    const QIcon helpIcon =
-        Aero::themeIcon({"help-contents", "help-browser", "system-help"});
-    QToolButton *helpButton = Aero::commandBarButton(helpIcon, tr("Help"));
-    helpButton->setShortcut(QKeySequence(Qt::Key_F1));
-    connect(helpButton, &QToolButton::clicked, this, &MainWindow::showAboutDialog);
-    m_commandLayout->addWidget(helpButton);
+    auto *help = new QAction(Aero::themeIcon({"help-contents", "system-help"}), tr("Help"), this);
+    help->setShortcut(QKeySequence(Qt::Key_F1));
+    addAction(help);
+    connect(help, &QAction::triggered, this, &MainWindow::showAboutDialog);
+    connect(organizeMenu, &QMenu::aboutToShow, this, [this, organizeMenu, help] {
+        clearHeaderMenu(*organizeMenu);
+        buildContextualCommands(*organizeMenu);
+        if (!organizeMenu->isEmpty())
+            organizeMenu->addSeparator();
+        if (!isComputerView()) {
+            organizeMenu->addActions({m_actCut, m_actCopy, m_actPaste, m_actRename, m_actDelete});
+            organizeMenu->addSeparator();
+        }
+        organizeMenu->addAction(m_actUndo);
+        organizeMenu->addAction(m_actSelectAll);
+        organizeMenu->addAction(m_actInvertSelection);
+        organizeMenu->addSeparator();
 
+        QMenu *layout = organizeMenu->addMenu(tr("Layout"));
+        auto *menus = layout->addAction(tr("Menu bar"), this,
+                                         [this](bool on) { menuBar()->setVisible(on); });
+        menus->setCheckable(true);
+        menus->setChecked(!menuBar()->isHidden());
+        auto *navigation = layout->addAction(tr("Navigation pane"), this,
+                                             [this](bool on) { m_places->setVisible(on); });
+        navigation->setCheckable(true);
+        navigation->setChecked(!m_places->isHidden());
+        layout->addAction(m_actPreviewPane);
+        layout->addAction(m_actDetailsPane);
+
+        organizeMenu->addAction(m_actOptions);
+        organizeMenu->addAction(m_actProperties);
+        organizeMenu->addSeparator();
+        organizeMenu->addAction(help);
+        organizeMenu->addAction(m_actClose);
+    });
+
+    auto *separator = new QFrame;
+    separator->setFrameShape(QFrame::VLine);
+    separator->setFrameShadow(QFrame::Sunken);
+    separator->setFixedHeight(17);
+    row->addWidget(separator);
+    m_actDetailsPane->setIcon(Aero::themeIcon({"sidebar-show", "view-right-new", "view-list-details"}));
+    row->addWidget(commandButton(m_actDetailsPane, Qt::ToolButtonTextBesideIcon));
     return bar;
 }
 
-void MainWindow::rebuildContextualCommands()
+void MainWindow::buildContextualCommands(QMenu &menu)
 {
-    // Rebuilt rather than shown and hidden, which buttons belong here depending
-    // on what is selected
-    for (QWidget *widget : std::as_const(m_contextualCommands)) {
-        // Removed at once, a deferred delete leaving the widget in the layout
-        // so the insert position below would count buttons on their way out
-        m_commandLayout->removeWidget(widget);
-        widget->hide();
-        widget->deleteLater();
-    }
-    m_contextualCommands.clear();
-
-    if (!m_commandLayout)
-        return;
-
-    // Before the stretch, always third from last
-    const int insertAt = m_commandLayout->count() - 3;
-    const auto addButton = [this, insertAt](const QString &text, QMenu *menu,
-                                            auto slot) {
-        auto *button = new Aero::MenuButton(text);
-        button->setShowArrow(menu != nullptr);
-        if (menu) {
-            button->setMenu(menu);
-        } else {
-            button->setPopupMode(QToolButton::DelayedPopup);
-            connect(button, &QToolButton::clicked, this, slot);
-        }
-        m_commandLayout->insertWidget(insertAt + m_contextualCommands.size(), button);
-        m_contextualCommands.append(button);
-    };
-
     if (isComputerView()) {
-        // Win7's own row, each opening the KDE app that does the same job
-        addButton(tr("System properties"), nullptr, [this] {
-            if (Settings::appMode() == Settings::AppMode::ExplorerOnly) {
-                openSystemApplication({QStringLiteral("org.kde.kinfocenter")});
-                return;
-            }
-            const QString page = ControlPanel::PageRegistry::pathFor(
-                ControlPanel::PageId::System);
-            navigateTo(Locations::controlPanel(page));
-        });
+        menu.addAction(m_actSystemProperties);
 
         // Whichever software manager is installed, Discover first as the one
         // that ships with Plasma
-        addButton(tr("Uninstall or change a program"), nullptr, [this] {
+        menu.addAction(tr("Uninstall or change a program"), this, [this] {
             if (Settings::appMode() == Settings::AppMode::ExplorerOnly) {
                               openSystemApplication({QStringLiteral("org.kde.discover"),
                                      QStringLiteral("org.manjaro.pamac.manager"),
@@ -2084,12 +2286,10 @@ void MainWindow::rebuildContextualCommands()
             navigateTo(Locations::controlPanel(page));
         });
 
-        addButton(tr("Map network drive"), nullptr,
-                  [this] { m_actMapDrive->trigger(); });
-        addButton(tr("Mount drives"), nullptr,
-                  [this] { m_actConnectDrives->trigger(); });
+        menu.addAction(m_actMapDrive);
+        menu.addAction(m_actConnectDrives);
 
-        addButton(tr("Open Control Panel"), nullptr, [this] {
+        menu.addAction(tr("Open Control Panel"), this, [this] {
             if (Settings::appMode() == Settings::AppMode::ExplorerOnly) {
                 openSystemApplication({QStringLiteral("systemsettings")});
                 return;
@@ -2101,36 +2301,29 @@ void MainWindow::rebuildContextualCommands()
 
     const QList<KFileItem> selection = selectedItems();
     if (isTrashView()) {
-        if (!selection.isEmpty()) {
-            QString restoreText = tr("Restore the selected items");
-            if (selection.size() == 1)
-                restoreText = tr("Restore this item");
-            addButton(restoreText, nullptr, [this] { m_actRestore->trigger(); });
-        } else if (m_model->rowCount() > 0) {
-            addButton(tr("Restore all items"), nullptr,
-                      [this] { m_actRestoreAll->trigger(); });
-        }
-        addButton(tr("Empty the Recycle Bin"), nullptr,
-                  [this] { m_actEmptyTrash->trigger(); });
+        if (m_actRestore->isEnabled())
+            menu.addAction(m_actRestore);
+        else if (m_actRestoreAll->isEnabled())
+            menu.addAction(m_actRestoreAll);
+        menu.addAction(m_actEmptyTrash);
         return;
     }
 
+    if (m_actEmptyTrash->isEnabled())
+        menu.addAction(m_actEmptyTrash);
     if (selection.isEmpty())
         return;
 
-    addButton(tr("Open"), nullptr, [this] { m_actOpen->trigger(); });
+    menu.addAction(m_actOpen);
 
-    // Win7 puts the extract command right here when an archive is picked
-    if (selection.size() == 1 && Archives::isBrowsable(selection.first())) {
-        addButton(tr("Extract all files"), nullptr,
-                  [this] { m_actExtract->trigger(); });
-    }
+    if (selection.size() == 1 && Archives::isBrowsable(selection.first()))
+        menu.addAction(m_actExtract);
 
     // Files only, a folder having exactly one thing that opens it
     const bool anyFiles = std::any_of(selection.cbegin(), selection.cend(),
                                       [](const KFileItem &item) { return !item.isDir(); });
     if (anyFiles) {
-        auto *openWithMenu = new QMenu(this);
+        QMenu *openWithMenu = menu.addMenu(tr("Open with"));
         connect(openWithMenu, &QMenu::aboutToShow, this, [this, openWithMenu] {
             openWithMenu->clear();
             const QList<KFileItem> items = selectedItems();
@@ -2140,23 +2333,7 @@ void MainWindow::rebuildContextualCommands()
                 KFileItemListProperties(KFileItemList(items)));
             m_itemActions->insertOpenWithActionsTo(nullptr, openWithMenu, {});
         });
-        addButton(tr("Open with"), openWithMenu, [] {});
     }
-
-    addButton(tr("Share with"), nullptr, [this] {
-        // The desktop's share plugins live in the item's service menu
-        const QList<KFileItem> items = selectedItems();
-        if (items.isEmpty())
-            return;
-        QMenu menu(this);
-        m_itemActions->setItemListProperties(
-            KFileItemListProperties(KFileItemList(items)));
-        m_itemActions->addActionsTo(&menu);
-        if (menu.isEmpty())
-            m_details->showMessage(tr("No sharing services are installed."));
-        else
-            menu.exec(QCursor::pos());
-    });
 }
 
 QWidget *MainWindow::buildSearchAgainBar()
@@ -2195,10 +2372,11 @@ QWidget *MainWindow::buildSearchAgainBar()
 void MainWindow::updateSearchAgainBar()
 {
     const QUrl url = currentUrl();
-    // Only the search worker can widen the scope
+    // Only a search worker (the walker or the index) can widen the scope
     m_searchAgainBar->setVisible(
         Locations::isSearch(url)
-        && KProtocolInfo::isKnownProtocol(QStringLiteral("filenamesearch")));
+        && (KProtocolInfo::isKnownProtocol(QStringLiteral("filenamesearch"))
+            || KProtocolInfo::isKnownProtocol(QStringLiteral("baloosearch"))));
 }
 
 void MainWindow::searchAgain(bool contents, bool wholeMachine)
@@ -2214,7 +2392,7 @@ void MainWindow::searchAgain(bool contents, bool wholeMachine)
     // Win7's computer scope is the whole machine, so the filesystem root
     const QUrl folder = wholeMachine ? QUrl::fromLocalFile(QStringLiteral("/"))
                                      : Locations::searchFolder(url);
-    navigateTo(Locations::search(folder, term, contents));
+    navigateToSearch(term, folder, contents);
 }
 
 QWidget *MainWindow::buildNotificationBar()
@@ -2348,7 +2526,6 @@ QWidget *MainWindow::buildBody()
         invalidateSelection();
         updateDetailsPane();
         updateActionStates();
-        rebuildContextualCommands();
         if (m_previewPane->isVisible())
             m_previewPane->setItems(selectedItems());
     });
@@ -2458,6 +2635,16 @@ QWidget *MainWindow::buildBody()
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
+    // Esc during a tab drag is the cancel the drag itself cannot tell
+    // apart from a drop on the desktop: remember it here, where every
+    // key press passes, and tearOffTab puts the tab back for it
+    if (m_tabDragActive && event->type() == QEvent::KeyPress
+        && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape)
+        m_tabDragEscaped = true;
+
+    if (watched == m_navBar && event->type() == QEvent::Resize)
+        QTimer::singleShot(0, this, &MainWindow::layoutNavigationJoin);
+
     // The pointer seen over a window a drag just let go of says where the drag
     // put it, and so how much frame the compositor counted in
     if (m_measureDrop && event->type() == QEvent::Enter) {
@@ -2478,6 +2665,38 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
                 candidate = QPoint(-1, -1);
             } else {
                 candidate = frame;
+            }
+        }
+    }
+
+    // Middle-drag on a grip moves the window: the navigation and command
+    // bars' own empty ground is glass a title bar would be held by, and a
+    // middle press there answers with autoscroll or nothing, never with
+    // the move the grip is for. Buttons and fields keep their own middle
+    // click (paste in a field), so only the bar itself qualifies
+    if (event->type() == QEvent::MouseButtonPress && isActiveWindow()
+        && (watched == m_navBar || watched == m_commandBar)) {
+        auto *mouse = static_cast<QMouseEvent *>(event);
+        if (mouse->button() == Qt::MiddleButton) {
+            auto *bar = qobject_cast<QWidget *>(watched);
+            const QPoint global = mouse->globalPosition().toPoint();
+            bool overControl = false;
+            if (bar) {
+                for (QWidget *child : bar->findChildren<QWidget *>()) {
+                    if (!child->isVisible()
+                        || !child->rect().contains(child->mapFromGlobal(global)))
+                        continue;
+                    if (qobject_cast<QAbstractButton *>(child)
+                        || qobject_cast<QLineEdit *>(child)) {
+                        overControl = true;
+                        break;
+                    }
+                }
+            }
+            if (!overControl) {
+                if (QWindow *handle = windowHandle())
+                    handle->startSystemMove();
+                return true;
             }
         }
     }
@@ -2516,21 +2735,6 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
         }
     }
 
-    // Any other key pressed while it is held cancels this, so the combinations
-    // are unaffected
-    if (event->type() == QEvent::KeyPress) {
-        auto *key = static_cast<QKeyEvent *>(event);
-        m_altAlone = (key->key() == Qt::Key_Alt);
-    } else if (event->type() == QEvent::KeyRelease) {
-        auto *key = static_cast<QKeyEvent *>(event);
-        if (key->key() == Qt::Key_Alt && m_altAlone && isActiveWindow()) {
-            m_altAlone = false;
-            menuBar()->setVisible(!menuBar()->isVisible());
-            return true;
-        }
-        m_altAlone = false;
-    }
-
     // Crumb links consume their own clicks below, so only the empty space, the
     // leading icon and the current segment reach here
     if (watched == m_pathBox && event->type() == QEvent::MouseButtonPress) {
@@ -2541,11 +2745,6 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
     // Not in the box's layout, so it has to be resized with it by hand
     if (watched == m_pathBox && event->type() == QEvent::Resize)
         layoutPathProgress();
-
-    // The glass grew or shrank with the tab strip, moving the frame line, and
-    // the inset call sets the new margins only after this resize
-    if (watched == m_navBar && event->type() == QEvent::Resize)
-        QTimer::singleShot(0, this, &MainWindow::layoutTabJoin);
 
     if (m_pathEdit && watched == m_pathEdit) {
         if (event->type() == QEvent::KeyPress) {
@@ -2648,7 +2847,13 @@ void MainWindow::showLocation(const QUrl &url)
         QSignalBlocker blocker(m_searchBox);
         m_searchBox->setText(Locations::searchTerm(url));
         m_model->setNameFilter(QString());
+        // Back/Forward land here without navigateToSearch having run, so the
+        // filters this search was made with are restated from its own text
+        applySearchFilters(SearchQueryParser::parse(Locations::searchTerm(url)),
+                           Locations::searchFolder(url),
+                           Locations::isBalooSearch(url));
     } else {
+        m_model->setItemFilter({});
         m_searchBox->clear();
     }
     // Neither has a folder to search
@@ -2662,7 +2867,6 @@ void MainWindow::showLocation(const QUrl &url)
     updateNotification();
     updateSearchAgainBar();
     updateActionStates();
-    rebuildContextualCommands();
 
     m_dwellTimer->stop();
     if (url.isLocalFile()) {
@@ -2827,6 +3031,61 @@ void MainWindow::updateWindowTitle()
         m_searchBox->setPlaceholderText(tr("Search %1").arg(label));
 }
 
+void MainWindow::applySearchFilters(const SearchQuery &query, const QUrl &folder,
+                                    bool balooScope)
+{
+    if (!query.hasFilters() && !balooScope) {
+        m_model->setItemFilter({});
+        return;
+    }
+
+    const QString folderPath = folder.isLocalFile()
+        ? QDir::cleanPath(folder.toLocalFile())
+        : QString();
+    m_model->setItemFilter([query, folderPath, balooScope](const KFileItem &item) {
+        if (balooScope && !folderPath.isEmpty() && folderPath != QLatin1String("/")) {
+            const QString path = QDir::cleanPath(item.url().toLocalFile());
+            if (path != folderPath && !path.startsWith(folderPath + QLatin1Char('/')))
+                return false;
+        }
+        return query.matches(item);
+    });
+}
+
+void MainWindow::navigateToSearch(const QString &originalText, const QUrl &folder,
+                                  bool contents)
+{
+    const SearchQuery query = SearchQueryParser::parse(originalText);
+    if (query.isEmpty() || !folder.isValid())
+        return;
+
+    Settings::addRecentSearch(originalText);
+    if (m_searchHistory)
+        m_searchHistory->setStringList(Settings::recentSearches());
+
+    const bool balooKnown =
+        KProtocolInfo::isKnownProtocol(QStringLiteral("baloosearch"));
+    const bool walkKnown =
+        KProtocolInfo::isKnownProtocol(QStringLiteral("filenamesearch"));
+    if (!balooKnown && !walkKnown) {
+        m_details->showMessage(tr("Searching subfolders needs kio-extras. "
+                                  "Showing matches in this folder only."));
+        return;
+    }
+
+    // A contents search goes to the index when there is one: Baloo answers
+    // in moments what the walking worker reads file by file, and the folder
+    // scope is narrowed back afterwards by the post-filter
+    const bool useBaloo = contents && balooKnown && !query.term.isEmpty();
+    const QUrl target = useBaloo
+        ? Locations::balooSearch(folder, query.term, originalText)
+        : Locations::search(folder,
+                            query.term.isEmpty() ? QStringLiteral(".") : query.term,
+                            contents, originalText);
+    applySearchFilters(query, folder, useBaloo);
+    navigateTo(target);
+}
+
 void MainWindow::startSearch()
 {
     const QString term = m_searchBox->text().trimmed();
@@ -2838,16 +3097,7 @@ void MainWindow::startSearch()
     if (!Settings::searchSubfolders())
         return;
 
-    // Without the search worker the navigation fails with a message that says
-    // nothing about what to install, and the filter typing applied is still in
-    // place so declining leaves the folder narrowed rather than empty
-    if (!KProtocolInfo::isKnownProtocol(QStringLiteral("filenamesearch"))) {
-        m_details->showMessage(tr("Searching subfolders needs kio-extras. "
-                                  "Showing matches in this folder only."));
-        return;
-    }
-
-    navigateTo(Locations::search(folder, term, Settings::searchFileContents()));
+    navigateToSearch(term, folder, Settings::searchFileContents());
 }
 
 void MainWindow::openNewWindow(const QUrl &url)
@@ -3076,10 +3326,8 @@ void MainWindow::duplicateTab(int index)
     insertTab(index + 1, state, true);
 }
 
-MainWindow *MainWindow::detachTab(int index)
+MainWindow::TabState MainWindow::takeTab(int index)
 {
-    if (index < 0 || index >= m_tabs.size() || m_tabs.size() < 2)
-        return nullptr;
     const TabState state = index == m_currentTab ? currentTabState() : m_tabs.at(index);
 
     // Taken out without going on the closed list, the tab living on elsewhere
@@ -3096,7 +3344,11 @@ MainWindow *MainWindow::detachTab(int index)
         m_tabStrip->setCurrentIndex(m_currentTab);
     }
     updateTabStripVisibility();
+    return state;
+}
 
+MainWindow *MainWindow::windowFromState(const TabState &state)
+{
     auto *window = new MainWindow(state.history.value(state.historyIndex, startLocation()));
     window->m_history = state.history;
     window->m_historyIndex = qBound(0, state.historyIndex, int(state.history.size()) - 1);
@@ -3107,29 +3359,450 @@ MainWindow *MainWindow::detachTab(int index)
     return window;
 }
 
+MainWindow *MainWindow::detachTab(int index)
+{
+    if (index < 0 || index >= m_tabs.size() || m_tabs.size() < 2)
+        return nullptr;
+    return windowFromState(takeTab(index));
+}
+
 void MainWindow::moveTabToNewWindow(int index)
 {
     if (MainWindow *window = detachTab(index))
         window->show();
 }
 
+QPixmap MainWindow::tabDragPixmap(const QUrl &url, const QString &label)
+{
+    // The tab itself, travelling: a selected tab as the strip draws one —
+    // its gradient, border, icon, name and close cross — with a soft
+    // shadow under it, at something like a tab's own size
+    QPixmap pixmap(208, 40);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+
+    const QRectF tabRect(3, 2, 202, 32);
+    QPainterPath shadow;
+    shadow.addRoundedRect(QRectF(5, 5, 202, 32), 6, 6);
+    painter.fillPath(shadow, QColor(0, 0, 0, 45));
+
+    QPainterPath path;
+    path.addRoundedRect(tabRect, 6, 6);
+    QLinearGradient fill(tabRect.topLeft(), tabRect.bottomLeft());
+    fill.setColorAt(0.0, QColor(251, 254, 255, 250));
+    fill.setColorAt(0.48, QColor(238, 247, 253, 250));
+    fill.setColorAt(0.55, QColor(218, 233, 245, 250));
+    fill.setColorAt(1.0, QColor(212, 228, 242, 250));
+    painter.fillPath(path, fill);
+    painter.setPen(QPen(QColor(93, 117, 139, 255), 1));
+    painter.setBrush(Qt::NoBrush);
+    painter.drawPath(path);
+
+    locationIcon(url).paint(&painter, QRect(11, 10, 16, 16));
+    QFont font = painter.font();
+    font.setPointSize(9);
+    painter.setFont(font);
+    painter.setPen(QColor(0x1E, 0x1E, 0x1E));
+    const QString text = painter.fontMetrics().elidedText(label, Qt::ElideRight, 148);
+    painter.drawText(QRect(33, 2, 152, 32),
+                     Qt::AlignVCenter | Qt::AlignLeft | Qt::TextSingleLine, text);
+
+    // The close cross at the tab's right end, as a real tab carries it
+    painter.setPen(QPen(QColor(0x1E, 0x1E, 0x1E, 200), 1.4));
+    painter.drawLine(191, 14, 199, 22);
+    painter.drawLine(199, 14, 191, 22);
+    painter.end();
+    return pixmap;
+}
+
+namespace {
+
+// The state of the queries a tab drag makes of KWin by script — where
+// this window stands, and where the pointer stands — each answered
+// back into this process over D-Bus while a nested event loop waits
+// for it: a blocking call would deadlock against the script's own
+// call back
+struct DropAnchor {
+    QEventLoop *loop = nullptr;
+    QString token;
+    QPoint point;
+    bool ready = false;
+    bool registered = false;
+    bool unavailable = false;
+    int failures = 0;
+};
+DropAnchor s_dropAnchor;
+
+} // namespace
+
+DropAnchorAdaptor::DropAnchorAdaptor(QObject *parent)
+    : QDBusAbstractAdaptor(parent)
+{
+}
+
+void DropAnchorAdaptor::report(const QString &token, const QString &xy)
+{
+    if (token != s_dropAnchor.token)
+        return;
+    const int comma = xy.indexOf(QLatin1Char(','));
+    if (comma < 0)
+        return;
+    s_dropAnchor.point = QPoint(xy.left(comma).toInt(), xy.mid(comma + 1).toInt());
+    s_dropAnchor.ready = true;
+    if (s_dropAnchor.loop)
+        s_dropAnchor.loop->quit();
+}
+
+namespace {
+
+// Runs one KWin script body reporting a point back over D-Bus (the body
+// calls the DropAnchorAdaptor with "@TOKEN@" as its token), waiting for
+// the answer in a nested event loop
+std::optional<QPoint> queryPointViaScript(const QString &body)
+{
+    DropAnchor &anchor = s_dropAnchor;
+    if (anchor.unavailable)
+        return std::nullopt;
+
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()
+        || !bus.interface()->isServiceRegistered(QStringLiteral("org.kde.KWin"))) {
+        anchor.unavailable = true;
+        return std::nullopt;
+    }
+    if (!anchor.registered) {
+        bus.registerService(QStringLiteral("org.explorer.DropAnchor"));
+        auto *owner = new QObject(qApp);
+        new DropAnchorAdaptor(owner);
+        bus.registerObject(QStringLiteral("/DropAnchor"), owner);
+        anchor.registered = true;
+    }
+
+    const QString token = QStringLiteral("%1-%2")
+                              .arg(QCoreApplication::applicationPid())
+                              .arg(QDateTime::currentMSecsSinceEpoch());
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    QDir().mkpath(dir);
+    const QString pluginName = QStringLiteral("explorer-drop-anchor-%1").arg(token);
+    const QString filePath = QStringLiteral("%1/%2.js").arg(dir, pluginName);
+    const QString script = QString(body)
+                               .replace(QStringLiteral("@TOKEN@"), token)
+                               .replace(QStringLiteral("@PID@"),
+                                        QString::number(QCoreApplication::applicationPid()));
+    QFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+        return std::nullopt;
+    file.write(script.toUtf8());
+    file.close();
+
+    QDBusInterface kwin(QStringLiteral("org.kde.KWin"),
+                        QStringLiteral("/Scripting"),
+                        QStringLiteral("org.kde.kwin.Scripting"), bus);
+    anchor.token = token;
+    anchor.ready = false;
+    anchor.point = {};
+    // Not blocking: the script calls back into this process, which a
+    // blocked call would keep from ever answering
+    kwin.callWithArgumentList(QDBus::NoBlock, QStringLiteral("loadScript"),
+                              {filePath, pluginName});
+    kwin.callWithArgumentList(QDBus::NoBlock, QStringLiteral("start"), {});
+    QEventLoop loop;
+    anchor.loop = &loop;
+    QTimer::singleShot(600, &loop, &QEventLoop::quit);
+    loop.exec();
+    anchor.loop = nullptr;
+
+    kwin.callWithArgumentList(QDBus::NoBlock, QStringLiteral("unloadScript"),
+                              {pluginName});
+    QFile::remove(filePath);
+
+    if (!anchor.ready) {
+        if (++anchor.failures >= 2)
+            anchor.unavailable = true;
+        qWarning() << "drop-anchor: no answer from KWin, the drop place will be off";
+        return std::nullopt;
+    }
+    anchor.failures = 0;
+    return anchor.point;
+}
+
+} // namespace
+
+std::optional<QPoint> MainWindow::globalClientOrigin()
+{
+    // The window being torn from is the active one: the press on its tab
+    // activated it, and nothing has taken the focus since
+    return queryPointViaScript(QStringLiteral(
+        "try {"
+        "  var w = workspace.activeWindow;"
+        "  if (w && w.pid == @PID@) {"
+        "    callDBus(\"org.explorer.DropAnchor\", \"/DropAnchor\","
+        "             \"org.explorer.DropAnchor\", \"report\", \"@TOKEN@\","
+        "             w.clientGeometry.x + \",\" + w.clientGeometry.y);"
+        "  }"
+        "} catch (e) {}"));
+}
+
+std::optional<QPoint> MainWindow::globalCursorPos()
+{
+    // Where the pointer stands globally, asked a moment after the button
+    // came up: a drag's own cursor position stops following once the
+    // pointer leaves this window's surface, so a tab let go on the
+    // desktop is put where the pointer was left, not where it was last
+    // seen over this window
+    return queryPointViaScript(QStringLiteral(
+        "try {"
+        "  callDBus(\"org.explorer.DropAnchor\", \"/DropAnchor\","
+        "           \"org.explorer.DropAnchor\", \"report\", \"@TOKEN@\","
+        "           workspace.cursorPos.x + \",\" + workspace.cursorPos.y);"
+        "} catch (e) {}"));
+}
+
 void MainWindow::tearOffTab(int index, const QPoint &grab)
 {
-    // The new window is laid out as this one, so the tab, alone at the start
-    // of its strip, sits where this window's first tab would
-    const QPoint strip = m_tabStrip->mapTo(this, QPoint(0, 0));
-    QSize size = this->size();
-    if ((isMaximized() || isFullScreen()) && normalGeometry().isValid())
-        size = normalGeometry().size();
-
-    MainWindow *window = detachTab(index);
-    if (!window)
+    if (index < 0 || index >= m_tabs.size())
         return;
-    // The size the last window closed at may have been maximized
-    window->setWindowState(window->windowState()
-                           & ~(Qt::WindowMaximized | Qt::WindowFullScreen));
-    window->resize(size);
-    window->followPointer(m_tabStrip, strip + TabStrip::loneTabPoint(grab));
+
+    // Only the tab travels, as in Windows 11: the tab comes off the row
+    // the moment it is dragged out of it, and what follows the pointer is
+    // the tab itself — its picture, icon and name — not a window. No
+    // window is made for it on the way; its state rides in the drag.
+    // Dropped on another window's tab row it joins there, dropped back
+    // on this row it lands where it was released, and dropped anywhere
+    // else it opens there as a window of its own. The window's only tab
+    // travels the same way: this window empties behind the drag (it
+    // stays shown — a drag begun from a hidden window can be refused
+    // outright, taking the whole gesture with it) and closes for good
+    // once the tab lands elsewhere, or takes its tab back if let go
+    // over it again
+    const int originalIndex = index;
+    // Where the strip sits in this window's client area, measured now:
+    // the grabbed point's client offset in the window it lands in is
+    // this plus the grab's place in the tab, and guessing the strip at
+    // the client's top put the window off by its actual distance down
+    // from it (the menu bar's height, when shown, included)
+    const QPoint stripOrigin = m_tabStrip->mapTo(this, QPoint(0, 0));
+    // And where this window stands on the desktop, asked of the
+    // compositor now, while it is still the active window: the cursor
+    // position a drag leaves behind is relative to this window, so a
+    // tab let go elsewhere can only be put back under the pointer with
+    // this known — guessing it put the new window off by exactly where
+    // this one stands
+    std::optional<QPoint> clientOrigin;
+    if (QGuiApplication::platformName().startsWith(QLatin1String("wayland")))
+        clientOrigin = globalClientOrigin();
+    const bool loneTab = m_tabs.size() == 1;
+    TabState state;
+    if (loneTab) {
+        state = currentTabState();
+        m_tabs.clear();
+        m_currentTab = -1;
+        m_tabStrip->removeTab(0);
+        updateTabStripVisibility();
+    } else {
+        state = takeTab(index);
+    }
+    const QPointer<MainWindow> self(this);
+
+    const QUrl url = state.history.value(state.historyIndex);
+    const QList<Crumb> crumbs = crumbsFor(url);
+    const QString label = crumbs.isEmpty() ? windowTitle() : crumbs.last().label;
+
+    auto *data = new QMimeData;
+    QByteArray tab;
+    {
+        QDataStream stream(&tab, QIODevice::WriteOnly);
+        stream << qint64(QCoreApplication::applicationPid()) << quintptr(this) << label
+               << state.history << state.historyIndex << state.selection << state.scroll;
+    }
+    data->setData(TabStrip::tabMimeType(), tab);
+
+    auto *drag = new QDrag(m_tabStrip);
+    drag->setMimeData(data);
+    const QPixmap pixmap = tabDragPixmap(url, label);
+    drag->setPixmap(pixmap);
+    drag->setHotSpot(QPoint(qBound(4, grab.x() + 3, pixmap.width() - 4),
+                            qBound(4, grab.y(), pixmap.height() - 4)));
+
+    m_tabDragConsumed = false;
+    m_tabDragEscaped = false;
+    m_tabDragActive = true;
+    drag->exec(Qt::MoveAction);
+    m_tabDragActive = false;
+    drag->deleteLater();
+
+    // Esc ends a drag without the button coming up, and the drag takes
+    // the press for itself before any filter here can see it: the tab
+    // still being held down is the abort's signature, where a drop has
+    // already let go
+    if (!m_tabDragConsumed && (QGuiApplication::mouseButtons() & Qt::LeftButton))
+        m_tabDragEscaped = true;
+
+    if (!self)
+        return;
+
+    // Joined elsewhere: a lone tab's window has nothing left to show
+    if (m_tabDragConsumed) {
+        if (loneTab) {
+            m_absorbed = true;
+            close();
+        }
+        return;
+    }
+
+    // Escaped from: the tab goes back where it was taken from, and this
+    // window comes back to the front with it
+    if (m_tabDragEscaped) {
+        if (loneTab) {
+            insertTab(0, state, true);
+            show();
+        } else {
+            insertTab(qBound(0, originalIndex, int(m_tabs.size())), state, false);
+        }
+        raise();
+        activateWindow();
+        return;
+    }
+
+    // Let go anywhere else — the desktop, another window's body, anywhere
+    // but a tab row: it opens there as a window of its own, at the place
+    // it was let go, and a lone tab's emptied window closes behind it
+    if (MainWindow *window = windowFromState(state)) {
+        const QSize size = (isMaximized() || isFullScreen()) && normalGeometry().isValid()
+            ? normalGeometry().size()
+            : this->size();
+        window->setWindowState(window->windowState()
+                               & ~(Qt::WindowMaximized | Qt::WindowFullScreen));
+        window->resize(size);
+        const bool wayland = QGuiApplication::platformName()
+                                 .startsWith(QLatin1String("wayland"));
+        QPoint dropPos = QCursor::pos();
+        // Under Wayland that position is relative to this window, the
+        // surface the drag grabs, and it stops following once the
+        // pointer leaves that surface, so over the desktop it is frozen
+        // where it was last seen over this window. The compositor is
+        // therefore asked where the pointer stands now, a moment after
+        // the button came up — where it was let go, desktop included —
+        // with this window's own corner, asked at the drag's start,
+        // covering the cursor position's own terms if that answer does
+        // not come
+        if (wayland) {
+            if (clientOrigin)
+                dropPos += *clientOrigin;
+            if (const std::optional<QPoint> cursor = globalCursorPos())
+                dropPos = *cursor;
+        }
+        const QPoint clientGrab = stripOrigin + QPoint(6 + grab.x(), grab.y());
+        if (!wayland)
+            window->setGeometry(QRect(dropPos - clientGrab, size));
+        else
+            // Registered before the window maps, so its windowAdded is
+            // the new window's alone, never a same-captioned elder's
+            placeWindowAtDrop(window, dropPos, clientGrab);
+        if (!wayland) {
+            window->show();
+            window->raise();
+            window->activateWindow();
+        } else {
+            // Briefly: the script's listener must be the one that has run
+            // before this window maps, or its arrival is never delivered
+            // to it and the window keeps the compositor's own placement
+            QTimer::singleShot(180, window, [window] {
+                window->show();
+                window->raise();
+                window->activateWindow();
+            });
+        }
+        if (loneTab) {
+            m_absorbed = true;
+            close();
+        }
+    }
+}
+
+void MainWindow::placeWindowAtDrop(MainWindow *window, const QPoint &dropPos,
+                                   const QPoint &grab)
+{
+    // Wayland clients cannot place themselves, so the compositor is asked
+    // afterwards: a KWin script puts the window's client corner where the
+    // drop implies — the grabbed point back under the cursor — found by
+    // pid and caption, unloaded again once it has run. The script measures
+    // this window's own frame-to-client offset as it goes, so no stored
+    // guess at it (the measured drag offset is for carried windows, whose
+    // frames the compositor counts differently) can put the window off
+    // by the decoration's height, as a fixed offset did
+    const QPoint clientPos = dropPos - grab;
+    const QString captionJson = QString::fromUtf8(
+        QJsonDocument(QJsonArray{window->windowTitle()}).toJson(QJsonDocument::Compact));
+    const QString quotedCaption = captionJson.mid(1, captionJson.size() - 2);
+
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    QDir().mkpath(dir);
+    const QString pluginName = QStringLiteral("explorer-drop-place-%1-%2")
+                                   .arg(QCoreApplication::applicationPid())
+                                   .arg(QDateTime::currentMSecsSinceEpoch());
+    const QString filePath = QStringLiteral("%1/%2.js").arg(dir, pluginName);
+    // Listening for the next window added, with the windows already open
+    // remembered and left alone: a same-captioned elder a pid-and-caption
+    // match could move instead of this one never qualifies, whenever in
+    // the race the script itself starts running
+    const QString script = QStringLiteral(
+                               "var done = false;"
+                               "var seen = {};"
+                               "function place(w, isNew) {"
+                               "  if (done || !w || w.pid !== %1 || w.caption !== %2) return;"
+                               "  if (!isNew && seen[String(w.internalId)]) return;"
+                               "  var cg = w.clientGeometry, fg = w.frameGeometry;"
+                               "  w.frameGeometry = {x: %3 - (cg.x - fg.x),"
+                               "                   y: %4 - (cg.y - fg.y),"
+                               "                   width: fg.width, height: fg.height};"
+                               "  done = true;"
+                               "}"
+                               "workspace.windowAdded.connect(function(w) { place(w, true); });"
+                               "var ws0 = workspace.windowList();"
+                               "for (var i = 0; i < ws0.length; i++) seen[String(ws0[i].internalId)] = true;"
+                               "for (var j = 0; j < ws0.length; j++) place(ws0[j], false);")
+                               .arg(QCoreApplication::applicationPid())
+                               .arg(quotedCaption)
+                               .arg(clientPos.x())
+                               .arg(clientPos.y());
+
+    QFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+        return;
+    file.write(script.toUtf8());
+    file.close();
+
+    QDBusInterface kwin(QStringLiteral("org.kde.KWin"),
+                        QStringLiteral("/Scripting"),
+                        QStringLiteral("org.kde.kwin.Scripting"),
+                        QDBusConnection::sessionBus());
+    if (!kwin.isValid()) {
+        QFile::remove(filePath);
+        return;
+    }
+    // Blocking, so the listener is registered before the caller shows the
+    // window this is called for and its arrival is the one caught
+    const QDBusMessage loaded = kwin.callWithArgumentList(
+        QDBus::Block, QStringLiteral("loadScript"), {filePath, pluginName});
+    if (loaded.type() == QDBusMessage::ErrorMessage || loaded.arguments().isEmpty()
+        || loaded.arguments().first().toInt() < 0) {
+        QFile::remove(filePath);
+        return;
+    }
+    kwin.callWithArgumentList(QDBus::Block, QStringLiteral("start"), {});
+    qWarning() << "drop-place: loaded, client target" << clientPos
+               << "drop" << dropPos << "grab" << grab
+               << "caption" << window->windowTitle();
+    QTimer::singleShot(900, [filePath, pluginName] {
+        QDBusInterface kwin(QStringLiteral("org.kde.KWin"),
+                            QStringLiteral("/Scripting"),
+                            QStringLiteral("org.kde.kwin.Scripting"),
+                            QDBusConnection::sessionBus());
+        kwin.call(QStringLiteral("unloadScript"), pluginName);
+        QFile::remove(filePath);
+    });
 }
 
 void MainWindow::followPointer(QWidget *dragSource, const QPoint &hotSpot)
@@ -3175,20 +3848,32 @@ void MainWindow::followPointer(QWidget *dragSource, const QPoint &hotSpot)
                   serialize(reinterpret_cast<qintptr>(handle)));
     data->setData(QStringLiteral("application/x-qt-mainwindowdrag-position"),
                   serialize(framed));
+    // The current tab's name, for the ghost tab the window it is dropped
+    // on draws where it would land, and for the drag's own picture below
+    const QUrl url = tabUrl(m_currentTab);
+    const QList<Crumb> crumbs = crumbsFor(url);
+    const QString label = crumbs.isEmpty() ? windowTitle() : crumbs.last().label;
+
     // For a strip it is dropped on, which only takes it from this process
     QByteArray tab;
     {
         QDataStream stream(&tab, QIODevice::WriteOnly);
-        stream << qint64(QCoreApplication::applicationPid()) << quintptr(this);
+        stream << qint64(QCoreApplication::applicationPid()) << quintptr(this) << label;
     }
     data->setData(TabStrip::tabMimeType(), tab);
 
     auto *drag = new QDrag(dragSource);
     drag->setMimeData(data);
-    // The window is what is dragged, and nothing else follows the pointer
-    QPixmap nothing(1, 1);
-    nothing.fill(Qt::transparent);
-    drag->setPixmap(nothing);
+    // The window itself is what the compositor moves under the pointer
+    // when it takes the toplevel drag. Where it does not, this picture of
+    // the tab is what follows the pointer instead, so the tab being
+    // carried is never invisible
+    {
+        const QPixmap pixmap = tabDragPixmap(url, label);
+        drag->setPixmap(pixmap);
+        drag->setHotSpot(QPoint(qBound(4, hotSpot.x() - 6, pixmap.width() - 4),
+                                qBound(4, hotSpot.y(), pixmap.height() - 4)));
+    }
 
     // The pointer only comes over the window once it is let go, which may be
     // seen before the drag has unwound
@@ -3231,6 +3916,23 @@ MainWindow *MainWindow::windowFromTabDrag(const QMimeData *data)
     return nullptr;
 }
 
+bool MainWindow::stateFromTabDrag(const QMimeData *data, TabState *state)
+{
+    if (!data || !data->hasFormat(TabStrip::tabMimeType()) || !state)
+        return false;
+    QDataStream stream(data->data(TabStrip::tabMimeType()));
+    qint64 pid = 0;
+    quintptr address = 0;
+    QString label;
+    stream >> pid >> address >> label >> state->history >> state->historyIndex
+        >> state->selection >> state->scroll;
+    if (stream.status() != QDataStream::Ok
+        || pid != QCoreApplication::applicationPid() || state->history.isEmpty())
+        return false;
+    state->historyIndex = qBound(0, state->historyIndex, int(state->history.size()) - 1);
+    return true;
+}
+
 void MainWindow::adoptTabs(MainWindow *source, int at)
 {
     if (!source || source == this)
@@ -3239,12 +3941,64 @@ void MainWindow::adoptTabs(MainWindow *source, int at)
     const QList<TabState> tabs = source->m_tabs;
     const int current = source->m_currentTab;
     at = qBound(0, at, int(m_tabs.size()));
+    // All in first, the source's current tab brought forward once at the
+    // end, rather than switching to each in turn while they land
     for (int i = 0; i < tabs.size(); ++i)
-        insertTab(at + i, tabs.at(i), i == current);
+        insertTab(at + i, tabs.at(i), false);
+    if (current >= 0 && current < tabs.size()) {
+        switchToTab(at + current);
+        if (m_tabStrip)
+            m_tabStrip->flashRange(at, at + tabs.size() - 1);
+    }
     source->m_absorbed = true;
     source->close();
     raise();
     activateWindow();
+}
+
+void MainWindow::moveTabToWindow(int index, MainWindow *target)
+{
+    if (!target || target == this || index < 0 || index >= m_tabs.size())
+        return;
+
+    // The only tab merges the whole window, as a drop of it does
+    if (m_tabs.size() == 1) {
+        target->adoptTabs(this, target->m_tabs.size());
+        return;
+    }
+
+    const TabState state = takeTab(index);
+    target->insertTab(target->m_tabs.size(), state, true);
+    if (target->m_tabStrip) {
+        const int last = target->m_tabs.size() - 1;
+        target->m_tabStrip->flashRange(last, last);
+    }
+    target->raise();
+    target->activateWindow();
+}
+
+void MainWindow::addOtherWindowsMenu(QMenu &menu, const QString &title,
+                                     const std::function<void(MainWindow *)> &action)
+{
+    QMenu *sub = menu.addMenu(title);
+    for (MainWindow *window : std::as_const(g_windows)) {
+        if (window == this || !window->isVisible())
+            continue;
+
+        QString label = window->windowTitle();
+        const QUrl url = window->tabUrl(window->m_currentTab);
+        if (label.isEmpty())
+            label = url.isLocalFile() ? url.toLocalFile() : url.toString();
+        if (window->m_tabs.size() > 1)
+            label += tr(" (%1 tabs)").arg(window->m_tabs.size());
+
+        QPointer<MainWindow> target(window);
+        sub->addAction(window->locationIcon(url), label, this, [target, action] {
+            if (target)
+                action(target.data());
+        });
+    }
+    sub->setEnabled(!sub->actions().isEmpty());
 }
 
 void MainWindow::cycleTab(int step)
@@ -3265,6 +4019,12 @@ void MainWindow::showTabContextMenu(int index, const QPoint &globalPos)
         QAction *move = menu.addAction(tr("Move tab to new window"), this,
                                        [this, index] { moveTabToNewWindow(index); });
         move->setEnabled(m_tabs.size() > 1);
+        if (g_windows.size() > 1) {
+            addOtherWindowsMenu(menu, tr("Move tab to another window"),
+                                 [this, index](MainWindow *target) {
+                                     moveTabToWindow(index, target);
+                                 });
+        }
         menu.addSeparator();
         // The key shown but not bound, Ctrl+W being the window's own command
         menu.addAction(tr("Close tab") + QLatin1Char('\t')
@@ -3276,6 +4036,13 @@ void MainWindow::showTabContextMenu(int index, const QPoint &globalPos)
         QAction *right = menu.addAction(tr("Close tabs to the right"), this,
                                         [this, index] { closeTabsToRight(index); });
         right->setEnabled(index < m_tabs.size() - 1);
+    } else if (g_windows.size() > 1) {
+        // The empty part of the strip: another window's tabs can be taken
+        // in whole from here, without a window having to be dragged over
+        addOtherWindowsMenu(menu, tr("Merge another window into this one"),
+                             [this](MainWindow *source) {
+                                 adoptTabs(source, m_tabs.size());
+                             });
     }
     menu.addSeparator();
     menu.addAction(m_actReopenTab);
@@ -3303,32 +4070,29 @@ void MainWindow::updateTabStripVisibility()
         // The glass grows or shrinks with it, which the inset call follows
         m_navBar->updateGeometry();
     }
-    QTimer::singleShot(0, this, &MainWindow::layoutTabJoin);
+    QTimer::singleShot(0, this, &MainWindow::layoutNavigationJoin);
 }
 
-void MainWindow::layoutTabJoin()
+void MainWindow::layoutNavigationJoin()
 {
-    if (!m_tabJoin)
+    if (!m_navigationJoin)
         return;
-    const QRect tab = m_tabStrip->currentTabRect();
-    // The frame line runs between the glass and the content, and with the
-    // classic theme there is none to cross
     const int gap = contentsMargins().top() - m_navBar->height();
-    if (!m_tabStrip->isVisible() || !tab.isValid() || gap <= 0 || gap > 4) {
-        m_tabJoin->hide();
+    if (gap <= 0 || gap > 4) {
+        m_navigationJoin->hide();
         return;
     }
-    const QPoint origin = m_tabStrip->mapTo(this, tab.topLeft());
-    m_tabJoin->setGeometry(origin.x(), m_navBar->height(), tab.width(), gap);
-    m_tabJoin->raise();
-    m_tabJoin->show();
-    m_tabJoin->update();
+    const int left = contentsMargins().left();
+    const int right = contentsMargins().right();
+    m_navigationJoin->setGeometry(left, m_navBar->height(), width() - left - right, gap);
+    m_navigationJoin->raise();
+    m_navigationJoin->show();
 }
 
 void MainWindow::resizeEvent(QResizeEvent *event)
 {
     QMainWindow::resizeEvent(event);
-    QTimer::singleShot(0, this, &MainWindow::layoutTabJoin);
+    QTimer::singleShot(0, this, &MainWindow::layoutNavigationJoin);
     SessionStore::instance()->windowResized();
 }
 
@@ -3336,9 +4100,16 @@ void MainWindow::changeEvent(QEvent *event)
 {
     QMainWindow::changeEvent(event);
     if (event->type() == QEvent::WindowStateChange) {
-        QTimer::singleShot(0, this, &MainWindow::layoutTabJoin);
+        QTimer::singleShot(0, this, &MainWindow::layoutNavigationJoin);
+        if (m_captionButtons) {
+            m_captionButtons->setVisible(!isFullScreen());
+            m_captionButtons->update();
+        }
         SessionStore::instance()->windowResized();
     }
+    if (event->type() == QEvent::ActivationChange && m_captionButtons)
+        for (QAbstractButton *button : m_captionButtons->findChildren<QAbstractButton *>())
+            button->update();
 }
 
 void MainWindow::showMountDialog()
@@ -3612,6 +4383,7 @@ void MainWindow::updateActionStates()
     m_actOpenWith->setEnabled(any && !trash);
     m_actCut->setEnabled(any && !trash);
     m_actCopy->setEnabled(any && !trash);
+    m_actShare->setEnabled(any && !trash);
     m_actCopyPath->setEnabled(any);
     m_actCreateLink->setEnabled(any && !trash && folder.isLocalFile());
     m_actPaste->setEnabled(!computer && !trash && !readOnly && FileOps::canPaste());
@@ -3620,12 +4392,9 @@ void MainWindow::updateActionStates()
     // Win7 renames a whole selection at once, so this is not a single item
     m_actRename->setEnabled(any && !trash && !readOnly);
     m_newFileMenu->setEnabled(!computer && !trash && !readOnly);
-    if (m_newButton)
-        m_newButton->setVisible(!computer);
-    if (m_newFolderButton) {
-        m_newFolderButton->setVisible(!computer);
-        m_newFolderButton->setEnabled(!trash && !readOnly);
-    }
+    m_newButton->setEnabled(m_newFileMenu->isEnabled());
+    m_computerCommands->setVisible(isComputerView());
+    m_fileCommands->setVisible(!computer);
     m_actProperties->setEnabled(!computer);
     m_actRestore->setEnabled(any && trash);
     m_actRestore->setVisible(trash);
@@ -3901,6 +4670,15 @@ void MainWindow::buildItemContextMenu(QMenu &menu,
     menu.addAction(m_actRename);
     menu.addAction(m_actDelete);
 
+    if (selection.size() == 1 && selection.first().isDir()
+        && selection.first().url().isLocalFile()) {
+        const QUrl folder = selection.first().url();
+        menu.addAction(tr("Disk usage"), this, [this, folder] {
+            DiskUsageDialog dialog(folder, this);
+            dialog.exec();
+        });
+    }
+
     menu.addSeparator();
     menu.addAction(m_actProperties);
 
@@ -3917,12 +4695,7 @@ void MainWindow::buildFolderContextMenu(QMenu &menu)
     for (QAction *action : m_viewModeGroup->actions())
         view->addAction(action);
 
-    QMenu *sort = menu.addMenu(tr("Sort by"));
-    for (QAction *action : m_sortGroup->actions())
-        sort->addAction(action);
-    sort->addSeparator();
-    sort->addAction(m_sortAscending);
-    sort->addAction(m_sortDescending);
+    buildSortMenu(*menu.addMenu(tr("Sort by")));
 
     QMenu *group = menu.addMenu(tr("Group by"));
     for (QAction *action : m_groupGroup->actions())
@@ -3950,6 +4723,11 @@ void MainWindow::buildFolderContextMenu(QMenu &menu)
 
     if (operationFolder().isLocalFile()) {
         menu.addSeparator();
+        const QUrl folder = operationFolder();
+        menu.addAction(tr("Disk usage"), this, [this, folder] {
+            DiskUsageDialog dialog(folder, this);
+            dialog.exec();
+        });
         menu.addAction(m_actOpenTerminal);
         // Only where it would help, offering it on a writable folder teaching
         // the user to reach for elevation by reflex
@@ -4017,28 +4795,51 @@ void MainWindow::showComputerContextMenu(const QUrl &url, const QPoint &globalPo
     menu.addAction(m_actConnectDrives);
     menu.addAction(m_actRefresh);
 
-    QMenu *sort = menu.addMenu(tr("Sort by"));
-    const std::pair<const char *, ComputerModel::SortKey> keys[] = {
-        {QT_TR_NOOP("Name"),       ComputerModel::SortByName},
-        {QT_TR_NOOP("Total size"), ComputerModel::SortBySize},
-        {QT_TR_NOOP("Free space"), ComputerModel::SortByFree},
-    };
-    for (const auto &[label, key] : keys) {
-        QAction *action = sort->addAction(tr(label));
-        action->setCheckable(true);
-        action->setChecked(m_computerModel->sortKey() == key);
-        connect(action, &QAction::triggered, this,
-                [this, key] { m_computerModel->setSortKey(key); });
-    }
+    buildSortMenu(*menu.addMenu(tr("Sort by")));
 
     if (mounted) {
         menu.addSeparator();
+        if (url.isLocalFile()) {
+            menu.addAction(tr("Disk usage"), this, [this, url] {
+                DiskUsageDialog dialog(url, this);
+                dialog.exec();
+            });
+        }
         menu.addAction(tr("Properties"), this, [this, url] {
             FileOps::showProperties({KFileItem(url)}, this);
         });
     }
 
     menu.exec(globalPos);
+}
+
+void MainWindow::buildSortMenu(QMenu &menu)
+{
+    if (!isComputerView()) {
+        for (QAction *action : m_sortGroup->actions()) {
+            action->setChecked(action->data().toInt() == m_model->sortColumn());
+            menu.addAction(action);
+        }
+        m_sortAscending->setChecked(m_model->sortOrder() == Qt::AscendingOrder);
+        m_sortDescending->setChecked(m_model->sortOrder() == Qt::DescendingOrder);
+        menu.addSeparator();
+        menu.addAction(m_sortAscending);
+        menu.addAction(m_sortDescending);
+        return;
+    }
+
+    const std::pair<const char *, ComputerModel::SortKey> keys[] = {
+        {QT_TR_NOOP("Name"),       ComputerModel::SortByName},
+        {QT_TR_NOOP("Total size"), ComputerModel::SortBySize},
+        {QT_TR_NOOP("Free space"), ComputerModel::SortByFree},
+    };
+    for (const auto &[label, key] : keys) {
+        QAction *action = menu.addAction(tr(label));
+        action->setCheckable(true);
+        action->setChecked(m_computerModel->sortKey() == key);
+        connect(action, &QAction::triggered, this,
+                [this, key] { m_computerModel->setSortKey(key); });
+    }
 }
 
 void MainWindow::buildSendToMenu(QMenu *menu)

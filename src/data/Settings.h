@@ -60,6 +60,10 @@ void setViewModeFor(const QUrl &url, ViewMode mode);
 QStringList recentPaths();
 void addRecentPath(const QString &path);
 
+// Typed into the search box, most recent first, feeding its completer
+QStringList recentSearches();
+void addRecentSearch(const QString &term);
+
 // Win7's default Favorites, the desktop and the downloads, already bookmarked
 // in the places file once, so one unpinned is not bookmarked again
 QStringList defaultFavoritesAdded();
@@ -77,8 +81,9 @@ void setAlwaysShowMenus(bool show);
 bool browseInNewWindow();
 void setBrowseInNewWindow(bool separate);
 
-// Folder Options, View, always show the tab bar; with it off the bar comes up
-// only once a second tab is opened, a single folder looking as it did on Win7
+// Folder Options, View, always show the tab bar; with it off the bar comes
+// up only once a second tab is opened, a single folder looking as it did
+// on Win7
 bool alwaysShowTabs();
 void setAlwaysShowTabs(bool show);
 
@@ -91,6 +96,12 @@ void setExternalFoldersInTabs(bool tabs);
 // again at the next logon, off by default as in Windows
 bool restoreFolderWindows();
 void setRestoreFolderWindows(bool restore);
+
+// Folders included in a library beyond its own XDG folder, by library id
+// ("documents", "music", "pictures", "videos"); shown under the library in
+// the navigation pane and managed from its context menu
+QStringList libraryFolders(const QString &library);
+void setLibraryFolders(const QString &library, const QStringList &paths);
 
 // Folder Options, General, the folders used most listed in Favorites after the
 // pinned ones, as Windows 10 and 11 list them under Quick access

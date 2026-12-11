@@ -23,6 +23,9 @@ find_package(KF6Config REQUIRED)
 find_package(KF6WidgetsAddons REQUIRED)
 find_package(KF6WindowSystem REQUIRED)
 # Solid knows a places entry's block device, which stands in for a drive letter
+# KFileMetaData fills the file Properties' Details tab; optional so the build
+# still works where it is not installed, the tab then showing a shorter list
+find_package(KF6FileMetaData QUIET)
 find_package(KF6Solid REQUIRED)
 find_package(AeroQt REQUIRED)
 # The Control Panel's: zlib and OpenSSL time the benchmark's compression and
@@ -75,6 +78,7 @@ add_executable(explorer
     src/ui/NavigationPane.cpp
     src/ui/PreviewPane.cpp
     src/ui/DetailsPane.cpp
+    src/ui/DiskUsageDialog.cpp
 
     # The Control Panel, shown inside Explorer's windows as Win7's is, with
     # each of its folders in a control folder beside Explorer's own
@@ -138,11 +142,16 @@ target_link_libraries(explorer PRIVATE
     KF6::WindowSystem
     KF6::Solid
     AeroQt
+    $<$<BOOL:${KF6FileMetaData_FOUND}>:KF6::FileMetaData>
     Qt6::OpenGL
     ZLIB::ZLIB
     OpenSSL::Crypto
     Cups::Cups
 )
+
+if(KF6FileMetaData_FOUND)
+    target_compile_definitions(explorer PRIVATE EXPLORER_HAS_FILEMETADATA)
+endif()
 
 set_target_properties(explorer PROPERTIES
     OUTPUT_NAME explorer

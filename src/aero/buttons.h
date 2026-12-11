@@ -11,7 +11,7 @@
 
 namespace Aero {
 
-// A flat text button ending in the Aero arrow, the Win7 Organize style
+// A command bar button with an optional icon and dropdown chevron.
 class MenuButton : public QToolButton {
     Q_OBJECT
 
@@ -37,6 +37,9 @@ protected:
     void paintEvent(QPaintEvent *) override;
 
 private:
+    QString commandLabel() const;
+    int commandIconWidth() const;
+
     static constexpr int kArrowWidth = 6;
     static constexpr int kSpacing = 5;
     static constexpr int kPillHeight = 24;

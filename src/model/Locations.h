@@ -58,7 +58,8 @@ inline QString controlPanelPage(const QUrl &url)
 //
 // Searching contents is opt in, since without an indexer it reads every file it
 // walks past
-inline QUrl search(const QUrl &folder, const QString &term, bool contents = false)
+inline QUrl search(const QUrl &folder, const QString &term, bool contents = false,
+                   const QString &title = QString())
 {
     QUrl url;
     url.setScheme(QStringLiteral("filenamesearch"));
@@ -68,21 +69,46 @@ inline QUrl search(const QUrl &folder, const QString &term, bool contents = fals
     if (contents)
         query.addQueryItem(QStringLiteral("checkContent"), QStringLiteral("yes"));
     // Echoed back as the listing's display name
-    query.addQueryItem(QStringLiteral("title"), term);
+    query.addQueryItem(QStringLiteral("title"), title.isEmpty() ? term : title);
     url.setQuery(query);
     return url;
+}
+
+// An indexed Baloo search. The worker reads the term from the "query" item
+// (a plain word matches names and contents alike); the folder scope is
+// carried in "url" for our own post-filter, the worker itself searching
+// the whole index
+inline QUrl balooSearch(const QUrl &folder, const QString &term,
+                        const QString &title = QString())
+{
+    QUrl url;
+    url.setScheme(QStringLiteral("baloosearch"));
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("query"), term);
+    query.addQueryItem(QStringLiteral("url"), folder.url());
+    query.addQueryItem(QStringLiteral("title"), title.isEmpty() ? term : title);
+    url.setQuery(query);
+    return url;
+}
+
+inline bool isBalooSearch(const QUrl &url)
+{
+    return url.scheme() == QLatin1String("baloosearch");
 }
 
 // So the search again strip can show which scope is in force
 inline bool isContentSearch(const QUrl &url)
 {
-    return QUrlQuery(url).queryItemValue(QStringLiteral("checkContent"))
-           == QLatin1String("yes");
+    // Baloo matches contents as well as names, always
+    return isBalooSearch(url)
+        || QUrlQuery(url).queryItemValue(QStringLiteral("checkContent"))
+               == QLatin1String("yes");
 }
 
 inline bool isSearch(const QUrl &url)
 {
-    return url.scheme() == QLatin1String("filenamesearch");
+    return url.scheme() == QLatin1String("filenamesearch")
+        || url.scheme() == QLatin1String("baloosearch");
 }
 
 inline QUrl searchFolder(const QUrl &url)
@@ -97,8 +123,14 @@ inline QString searchTerm(const QUrl &url)
 {
     if (!isSearch(url))
         return {};
-    return QUrlQuery(url).queryItemValue(QStringLiteral("search"),
-                                         QUrl::FullyDecoded);
+    const QUrlQuery query(url);
+    const QString title = query.queryItemValue(QStringLiteral("title"),
+                                               QUrl::FullyDecoded);
+    if (!title.isEmpty())
+        return title;
+    if (isBalooSearch(url))
+        return query.queryItemValue(QStringLiteral("query"), QUrl::FullyDecoded);
+    return query.queryItemValue(QStringLiteral("search"), QUrl::FullyDecoded);
 }
 
 } // namespace Locations

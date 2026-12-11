@@ -1,6 +1,7 @@
 #include "ui/control/pages/ProgramsFeaturesPage.h"
 #include "DetailsPane.h"
 #include "MessageBoxes.h"
+#include "ui/control/Commands.h"
 #include "ui/control/IconHelper.h"
 #include "ui/control/Win7Ui.h"
 #include "aero/sounds.h"
@@ -647,7 +648,8 @@ QList<SidebarLink> ProgramsFeaturesPage::sidebarLinks()
 {
     return {
         Nav::to("View installed updates", PageId::InstalledUpdates),
-        Nav::plain("Turn Linux features on or off"),
+        Nav::command("Turn Linux features on or off",
+                     kcm("kcm_componentchooser")),
     };
 }
 

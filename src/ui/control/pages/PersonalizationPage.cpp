@@ -177,7 +177,7 @@ QList<SidebarLink> PersonalizationPage::sidebarSeeAlso()
 {
     return {
         Nav::command("Display", kcm("kcm_kscreen")),
-        Nav::plain("Taskbar and Start Menu"),
+        Nav::command("Taskbar and Start Menu", kcm("kcm_kwindecoration")),
         Nav::to("Ease of Access Center", PageId::EaseOfAccess),
     };
 }

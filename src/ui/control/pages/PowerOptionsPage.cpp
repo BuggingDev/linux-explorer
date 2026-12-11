@@ -1,4 +1,5 @@
 #include "ui/control/pages/PowerOptionsPage.h"
+#include "ui/control/Commands.h"
 #include "ui/control/Win7Ui.h"
 
 #include <QScrollArea>
@@ -110,10 +111,14 @@ QList<SidebarLink> PowerOptionsPage::sidebarLinks()
     // "Control Panel Home" is prepended by the sidebar shell itself, so it must
     // not be repeated here
     return {
-        Nav::plain("Require a password when the computer wakes"),
-        Nav::plain("Choose what the power buttons do"),
-        Nav::plain("Create a power plan"),
-        Nav::plain("Choose when to turn off the display"),
+        Nav::command("Require a password when the computer wakes",
+                     kcm("kcm_screenlocker")),
+        Nav::command("Choose what the power buttons do",
+                     kcm("kcm_powerdevilprofilesconfig")),
+        Nav::command("Create a power plan",
+                     kcm("kcm_powerdevilprofilesconfig")),
+        Nav::command("Choose when to turn off the display",
+                     kcm("kcm_powerdevilprofilesconfig")),
     };
 }
 
