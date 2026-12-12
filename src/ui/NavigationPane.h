@@ -11,6 +11,7 @@ class KDirWatch;
 class KFilePlacesModel;
 class QDropEvent;
 class QModelIndex;
+class QTimer;
 class QTreeWidget;
 class QTreeWidgetItem;
 
@@ -30,6 +31,7 @@ class NavigationPane : public QWidget {
 
 public:
     explicit NavigationPane(QWidget *parent = nullptr);
+    ~NavigationPane() override;
 
     // Shared with the address bar, which resolves its icon from these entries
     KFilePlacesModel *placesModel() const;
@@ -39,10 +41,20 @@ public:
     // row already on show that leads to the folder
     void setCurrentUrl(const QUrl &url);
 
+    // The row holding the keyboard, for the window's file commands there
+    QUrl selectedUrl() const;
+    void revealFolder(const QUrl &folder);
+
     // Keeps expanded folders open, the model repopulating on every plug
     void refresh();
+    void pinFolder(const QUrl &url);
+    bool isPinned(const QUrl &url) const;
+    static bool canPinFolder(const QUrl &url);
+    void unpinFolder(const QUrl &url);
+    QList<QUrl> quickAccessFolders() const;
 
 Q_SIGNALS:
+    void quickAccessChanged();
     void urlActivated(const QUrl &url);
     void newWindowRequested(const QUrl &url);
 
@@ -59,6 +71,10 @@ Q_SIGNALS:
     // From the network heading's context menu
     void mapDriveRequested();
 
+    // Alt+Enter or Alt+double-click on the Computer row, whose properties
+    // are the system's
+    void systemPropertiesRequested();
+
     // The event is still live and must be used before returning
     void dropped(QDropEvent *event, const QUrl &destination);
 
@@ -72,7 +88,7 @@ private:
     // be ignored rather than clearing the tree and rescanning every open branch
     QStringList placesSignature() const;
 
-    QTreeWidgetItem *addGroup(const QString &title, const QUrl &url = QUrl());
+    QTreeWidgetItem *addGroup(const QString &title, const QIcon &icon, const QUrl &url = {});
     void addEntry(QTreeWidgetItem *group, const QModelIndex &placeIndex);
 
     // A folder with no bookmark behind it, such as a library the places model
@@ -83,11 +99,9 @@ private:
     // A folder used often, after the pinned ones
     void addFrequentEntry(QTreeWidgetItem *group, const QUrl &url);
 
-    // Into the desktop's places, which is what Favorites lists as pinned
-    void pinFolder(const QUrl &url);
-
     // Pinning or unpinning a row, from its pin or its menu
     void togglePin(QTreeWidgetItem *item);
+    QTreeWidgetItem *pinnedItem(const QUrl &url) const;
 
     // The pin's place on the row, in the tree's viewport
     QRect pinRect(QTreeWidgetItem *item) const;
@@ -105,11 +119,19 @@ private:
     // Called again whenever what is on show can change
     void syncHighlight();
 
+    // Writes the expanded branches to Settings, debounced so a rebuild's
+    // storm of expand signals is one write
+    void scheduleExpandedSave();
+    void saveExpanded();
+
     // The folder's own row if on show, otherwise the deepest visible one
     // containing it, and nothing at all if none leads to it
-    QTreeWidgetItem *highlightTarget() const;
+    QTreeWidgetItem *highlightTarget(const QUrl &target, bool visibleOnly = true) const;
+    void continueReveal();
+    bool handleTreeKey(QKeyEvent *key);
 
     void showContextMenu(const QPoint &pos);
+    void showItemProperties(QTreeWidgetItem *item);
 
     // The library dialog behind a Libraries row: the folders the library
     // includes, the primary one first and not removable from here
@@ -123,8 +145,8 @@ private:
     // Rebuilt with the tree, and null whenever the tree has no such heading
     QTreeWidgetItem *m_favorites = nullptr;
 
-    // A press that landed on a pin, whose release must not open the row
-    bool m_pinPressed = false;
+    // A pin or property gesture must not activate the row on release.
+    bool m_skipRowClick = false;
 
     // The row whose pin the pointer is on, which the delegate draws lit
     QPersistentModelIndex m_hotPin;
@@ -138,9 +160,11 @@ private:
 
     // So the highlight survives a rebuild
     QUrl m_currentUrl;
+    QUrl m_revealTarget;
 
-    // Reopened after a rebuild
+    // Reopened after a rebuild, and kept across runs in Settings
     QSet<QUrl> m_expanded;
+    QTimer *m_expandSaveTimer = nullptr;
 
     // Scans in flight, so reexpanding a folder starts no duplicate
     QSet<QUrl> m_scanning;

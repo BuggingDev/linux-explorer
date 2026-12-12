@@ -1,5 +1,6 @@
 #include "OptionsDialog.h"
 #include "Branding.h"
+#include "FolderIcons.h"
 #include "FrequentFolders.h"
 #include "SessionStore.h"
 #include "aero/icons.h"
@@ -28,7 +29,7 @@ constexpr int kDialogHeight = 470;
 constexpr int kGroupIndent = 4;
 
 // Qt's default spacing crowds both the title and the frame
-QGroupBox *group(const QString &title)
+QGroupBox *optionGroup(const QString &title)
 {
     auto *box = new QGroupBox(title);
     Aero::setPointSize(box, 9);
@@ -146,6 +147,8 @@ OptionsDialog::OptionsDialog(QWidget *parent)
     }
     connect(m_includeSubfolders, &QCheckBox::toggled, this, touched);
     connect(m_showFrequent, &QCheckBox::toggled, this, touched);
+    connect(m_openOnHome, &QCheckBox::toggled, this, touched);
+    connect(m_rememberFiles, &QCheckBox::toggled, this, touched);
     connect(m_advanced, &QTreeWidget::itemChanged, this, touched);
 
     // The larger of Windows' size and what the layout needs, since a wider font
@@ -161,7 +164,7 @@ QWidget *OptionsDialog::buildGeneralTab()
     layout->setContentsMargins(12, 12, 12, 12);
     layout->setSpacing(10);
 
-    QGroupBox *browse = group(tr("Browse folders"));
+    QGroupBox *browse = optionGroup(tr("Browse folders"));
     m_sameWindow = radio(tr("Open each folder in the same window"));
     m_ownWindow = radio(tr("Open each folder in its own window"));
     QWidget *browseChoices = column({m_sameWindow, m_ownWindow});
@@ -169,7 +172,7 @@ QWidget *OptionsDialog::buildGeneralTab()
         illustrated(Aero::themeIcon({"folder-open", "folder"}), browseChoices));
     layout->addWidget(browse);
 
-    QGroupBox *click = group(tr("Click items as follows"));
+    QGroupBox *click = optionGroup(tr("Click items as follows"));
     m_singleClick = radio(tr("Single-click to open an item"));
     m_doubleClick = radio(tr("Double-click to open an item (single-click to select)"));
     QWidget *clickChoices = column({m_singleClick, m_doubleClick});
@@ -179,7 +182,7 @@ QWidget *OptionsDialog::buildGeneralTab()
 
     // Ours rather than Windows', where Explorer and the Control Panel could
     // not be had apart
-    QGroupBox *programs = group(tr("Programs"));
+    QGroupBox *programs = optionGroup(tr("Programs"));
     m_modeBoth = radio(tr("Explorer and Control Panel"));
     m_modeExplorer = radio(tr("Explorer only"));
     m_modeExplorer->setToolTip(
@@ -192,9 +195,11 @@ QWidget *OptionsDialog::buildGeneralTab()
     programs->layout()->addWidget(
         illustrated(Aero::themeIcon({"preferences-system"}), programChoices));
     layout->addWidget(programs);
+    m_openOnHome = check(tr("Open File Explorer to Home instead of Computer"));
+    layout->addWidget(m_openOnHome);
 
     // Windows 10's Privacy group, for the folders Favorites lists on its own
-    QGroupBox *privacy = group(tr("Privacy"));
+    QGroupBox *privacy = optionGroup(tr("Privacy"));
     m_showFrequent = check(tr("Show frequently used folders in Favorites"));
     auto *clearRow = new QHBoxLayout;
     clearRow->setContentsMargins(0, 0, 0, 0);
@@ -211,14 +216,18 @@ QWidget *OptionsDialog::buildGeneralTab()
     privacyLayout->setContentsMargins(0, 0, 0, 0);
     privacyLayout->setSpacing(4);
     privacyLayout->addWidget(m_showFrequent);
+    m_rememberFiles = check(tr("Show recently opened files in Home"));
+    privacyLayout->addWidget(m_rememberFiles);
     privacyLayout->addLayout(clearRow);
     privacy->layout()->addWidget(
         illustrated(Aero::themeIcon({"document-open-recent", "folder"}), privacyColumn));
     layout->addWidget(privacy);
 
     // At once, as in Windows, there being nothing for Cancel to put back
-    connect(clear, &QPushButton::clicked, this, [clear] {
+    connect(clear, &QPushButton::clicked, this, [this, clear] {
         FrequentFolders::instance()->clear();
+        Settings::clearHistory();
+        Q_EMIT historyCleared();
         clear->setEnabled(false);
     });
 
@@ -272,7 +281,7 @@ QWidget *OptionsDialog::buildViewTab()
     layout->setContentsMargins(12, 12, 12, 12);
     layout->setSpacing(10);
 
-    QGroupBox *views = group(tr("Folder views"));
+    QGroupBox *views = optionGroup(tr("Folder views"));
     auto *viewsText = new QLabel(
         tr("You can apply the view (such as Details or Icons) that you are "
            "using for this folder to all folders of this type."));
@@ -322,7 +331,7 @@ QWidget *OptionsDialog::buildViewTab()
 
     auto *files = new QTreeWidgetItem(m_advanced);
     files->setText(0, tr("Files and Folders"));
-    files->setIcon(0, Aero::themeIcon({"folder"}));
+    files->setIcon(0, FolderIcons::folder());
     files->setFlags(Qt::ItemIsEnabled);
 
     m_alwaysShowMenus = addCheck(files, tr("Always show menus"),
@@ -341,6 +350,12 @@ QWidget *OptionsDialog::buildViewTab()
     m_restoreWindows = addCheck(files, tr("Restore previous folder windows at logon"),
         tr("Opens the folder windows and their tabs that were open when you "
            "logged off."));
+    m_fullPathTitle = addCheck(files, tr("Display the full path in the title bar"),
+        tr("Names the window with the folder's whole path instead of its "
+           "last segment."));
+    m_showStatusBar = addCheck(files, tr("Show status bar"),
+        tr("Puts the bar under the details pane with the item count, the "
+           "selection's size and the volume's free space."));
     m_notifyUnmounted = addCheck(files,
         tr("Suggest to mount unmounted drives"),
         tr("Shows a banner in Computer when a connected drive is not mounted. "
@@ -349,7 +364,7 @@ QWidget *OptionsDialog::buildViewTab()
 
     auto *hidden = new QTreeWidgetItem(files);
     hidden->setText(0, tr("Hidden files and folders"));
-    hidden->setIcon(0, Aero::themeIcon({"folder"}));
+    hidden->setIcon(0, FolderIcons::folder());
     hidden->setFlags(Qt::ItemIsEnabled);
     addRadioPair(hidden, tr("Don't show hidden files, folders, or drives"),
                  tr("Show hidden files, folders, and drives"),
@@ -401,7 +416,7 @@ QWidget *OptionsDialog::buildSearchTab()
     layout->setContentsMargins(12, 12, 12, 12);
     layout->setSpacing(10);
 
-    QGroupBox *what = group(tr("What to search"));
+    QGroupBox *what = optionGroup(tr("What to search"));
     m_namesOnly = radio(tr("Search file names only"));
     m_namesAndContents = radio(tr("Search file names and contents"));
     // Windows had an indexer, and without one the cost is stated where the
@@ -419,7 +434,7 @@ QWidget *OptionsDialog::buildSearchTab()
         illustrated(Aero::themeIcon({"system-search", "edit-find"}), whatChoices));
     layout->addWidget(what);
 
-    QGroupBox *how = group(tr("How to search"));
+    QGroupBox *how = optionGroup(tr("How to search"));
     m_includeSubfolders = check(tr("Include subfolders in search results"));
     m_includeSubfolders->setToolTip(
         tr("With this off, Enter in the search box leaves the current folder "
@@ -450,6 +465,8 @@ void OptionsDialog::load()
     m_modeExplorer->setChecked(mode == Settings::AppMode::ExplorerOnly);
     m_modeControlPanel->setChecked(mode == Settings::AppMode::ControlPanelOnly);
     m_showFrequent->setChecked(Settings::showFrequentFolders());
+    m_openOnHome->setChecked(Settings::openOnHome());
+    m_rememberFiles->setChecked(Settings::rememberFiles());
 
     const auto state = [](bool on) {
         return on ? Qt::Checked : Qt::Unchecked;
@@ -464,6 +481,8 @@ void OptionsDialog::load()
     m_alwaysShowTabs->setCheckState(0, state(Settings::alwaysShowTabs()));
     m_externalTabs->setCheckState(0, state(Settings::externalFoldersInTabs()));
     m_restoreWindows->setCheckState(0, state(Settings::restoreFolderWindows()));
+    m_fullPathTitle->setCheckState(0, state(Settings::fullPathInTitle()));
+    m_showStatusBar->setCheckState(0, state(Settings::showStatusBar()));
 
     const bool friendly = Branding::windowsFriendlyMode();
     m_friendlyMode->setCheckState(0, state(friendly));
@@ -487,6 +506,8 @@ void OptionsDialog::save()
         mode = Settings::AppMode::ControlPanelOnly;
     Settings::setAppMode(mode);
     Settings::setShowFrequentFolders(m_showFrequent->isChecked());
+    Settings::setOpenOnHome(m_openOnHome->isChecked());
+    Settings::setRememberFiles(m_rememberFiles->isChecked());
 
     const auto checked = [](QTreeWidgetItem *item) {
         return item->checkState(0) == Qt::Checked;
@@ -502,6 +523,8 @@ void OptionsDialog::save()
         Settings::setRestoreFolderWindows(checked(m_restoreWindows));
         SessionStore::instance()->settingChanged();
     }
+    Settings::setFullPathInTitle(checked(m_fullPathTitle));
+    Settings::setShowStatusBar(checked(m_showStatusBar));
 
     Branding::setWindowsFriendlyMode(checked(m_friendlyMode));
     Branding::setUseWindowsNames(checked(m_windowsNames));
@@ -521,6 +544,8 @@ void OptionsDialog::restoreDefaults()
         m_doubleClick->setChecked(true);
         m_modeBoth->setChecked(true);
         m_showFrequent->setChecked(true);
+        m_openOnHome->setChecked(false);
+        m_rememberFiles->setChecked(true);
         break;
 
     case 1:
@@ -534,6 +559,8 @@ void OptionsDialog::restoreDefaults()
         m_alwaysShowTabs->setCheckState(0, Qt::Checked);
         m_externalTabs->setCheckState(0, Qt::Unchecked);
         m_restoreWindows->setCheckState(0, Qt::Unchecked);
+        m_fullPathTitle->setCheckState(0, Qt::Unchecked);
+        m_showStatusBar->setCheckState(0, Qt::Unchecked);
         m_friendlyMode->setCheckState(0, Qt::Unchecked);
         m_windowsNames->setCheckState(0, Qt::Unchecked);
         break;

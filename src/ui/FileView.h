@@ -37,6 +37,9 @@ public:
 
     QAbstractItemView *currentView() const;
 
+    // Grouped views expose proxy indices. Map to the directory's listing.
+    KFileItem itemAtViewIndex(const QModelIndex &index) const;
+
     // How far down the list is scrolled, which each tab keeps for itself
     int scrollPosition() const;
     void setScrollPosition(int position);
@@ -46,6 +49,7 @@ public:
 
     // Shared by both views, so a caller can connect to it once
     QItemSelectionModel *selectionModel() const;
+    // One index in the flat model's name column per selected file.
     QModelIndexList selectedIndexes() const;
 
     // Where a paste or a drop onto empty space lands
@@ -136,10 +140,6 @@ private:
     bool grouped() const;
 
     QModelIndex viewIndexFor(const QUrl &url) const;
-
-    // While grouping is on those indices are the proxy's, and the directory
-    // model reads only the flat listing's
-    KFileItem itemAtViewIndex(const QModelIndex &index) const;
 
     // A model swap replaces the details view's selection model with a fresh one
     void rebindSelection();

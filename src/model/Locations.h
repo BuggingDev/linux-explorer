@@ -13,6 +13,10 @@
 // forwarding a location to a job has to check for it first
 namespace Locations {
 
+inline QUrl home() { return QUrl(QStringLiteral("explorer-home:///")); }
+inline QUrl gallery() { return QUrl(QStringLiteral("gallery:///")); }
+inline bool isCollection(const QUrl &url) { return url == home() || url == gallery(); }
+
 inline QUrl computer()
 {
     return QUrl(QStringLiteral("computer:///"));

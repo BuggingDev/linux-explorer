@@ -80,7 +80,8 @@ void extractArchive(const QUrl &archiveUrl, const QUrl &destination,
 
 // Win7's send to compressed folder, which goes to Ark since KIO's archive
 // workers are read only, and false when Ark is not installed
-bool compress(const QList<QUrl> &sources, QWidget *window);
+bool compress(const QList<QUrl> &sources, QWidget *window,
+              const QString &format = QStringLiteral("zip"));
 bool canCompress();
 
 // The desktop's normal open machinery, including the executable prompts

@@ -14,6 +14,7 @@ class QLineEdit;
 class QListWidget;
 class QPlainTextEdit;
 class QPushButton;
+class QStorageInfo;
 class QTimer;
 
 namespace KIO {
@@ -31,6 +32,7 @@ public:
 
 private:
     QWidget *buildGeneralTab();
+    QWidget *buildDriveTab(const QStorageInfo &volume);
     QWidget *buildDetailsTab();
     QWidget *buildCustomizeTab();
     QWidget *buildSecurityTab();
@@ -102,6 +104,8 @@ private:
     QComboBox *m_templateCombo = nullptr;
     QComboBox *m_iconCombo = nullptr;
     QLabel *m_iconPreview = nullptr;
+    int m_originalTemplate = -1;
+    int m_originalIcon = -1;
 
     // The Details tab's rows, filled in as the extractor answers
     QGridLayout *m_detailsGrid = nullptr;

@@ -1,5 +1,6 @@
 #include "FileOps.h"
 #include "AccessDialogs.h"
+#include "DetailsPane.h"
 #include "FileProgressDialog.h"
 #include "PropertiesDialog.h"
 
@@ -31,7 +32,6 @@
 #include <QMimeData>
 #include <QProcess>
 #include <QStandardPaths>
-#include <QStorageInfo>
 #include <QStringList>
 #include <functional>
 
@@ -352,10 +352,37 @@ bool renameChain(RenameInstance *instance, QList<RenameStep> steps)
 
 } // namespace
 
+// The names no file may carry here, checked before any job starts so the
+// refusal is Explorer's own words rather than the worker's error: empty,
+// "." or "..", and the characters Linux itself forbids, the slash and the
+// NUL. Surrounding blanks are trimmed first, as in Explorer; the KIO job
+// stays behind this as the backstop for everything else.
+bool checkedName(const QString &name, QString *cleaned, QWidget *window)
+{
+    const QString trimmed = name.trimmed();
+    const QString title = translate("Error Renaming File or Folder");
+    const auto refuse = [&window, &title](const QString &message) {
+        if (window)
+            KMessageBox::error(window, message, title);
+        return false;
+    };
+    if (trimmed.isEmpty())
+        return refuse(translate("You must type a file name."));
+    if (trimmed == QLatin1String(".") || trimmed == QLatin1String(".."))
+        return refuse(translate("That is not a valid name. Type a different name."));
+    if (trimmed.contains(QLatin1Char('/')) || trimmed.contains(QChar('\0')))
+        return refuse(translate("A file name can't contain the following character: /"));
+    *cleaned = trimmed;
+    return true;
+}
+
 bool rename(const QUrl &url, const QString &newName, QWidget *window)
 {
+    QString cleaned;
+    if (!checkedName(newName, &cleaned, window))
+        return false;
     auto *instance = new RenameInstance(window, url);
-    KIO::CopyJob *job = instance->startRename(url, newName);
+    KIO::CopyJob *job = instance->startRename(url, cleaned);
     if (!job) {
         delete instance;
         return false;
@@ -373,15 +400,16 @@ bool renameBatch(const QList<KFileItem> &items, const QString &baseName,
 {
     Q_ASSERT(!items.isEmpty());
 
-    if (baseName.isEmpty())
+    QString cleaned;
+    if (!checkedName(baseName, &cleaned, window))
         return false;
 
     if (items.size() == 1)
-        return rename(items.first().url(), baseName, window);
+        return rename(items.first().url(), cleaned, window);
 
     // The editor is prefilled with one file's real name, so an unchanged
     // commit still carries its extension and every file would end up with two
-    QString stem = baseName;
+    QString stem = cleaned;
     const QString firstName = items.constFirst().name();
     const int firstDot = firstName.lastIndexOf(QLatin1Char('.'));
     if (firstDot > 0) {
@@ -444,23 +472,43 @@ bool canCompress()
     return !QStandardPaths::findExecutable(QStringLiteral("ark")).isEmpty();
 }
 
-bool compress(const QList<QUrl> &sources, QWidget *window)
+bool compress(const QList<QUrl> &sources, QWidget *window, const QString &format)
 {
-    Q_UNUSED(window)
     if (sources.isEmpty() || !canCompress())
         return false;
 
-    // The one operation not going through KIO, whose archive workers are read
-    // only, and Ark is asked for its dialogless mode, which names the archive
-    // after its contents the way Win7 does
-    QStringList arguments{QStringLiteral("--batch"),
-                          QStringLiteral("--autofilename"),
-                          QStringLiteral("zip")};
-    for (const QUrl &url : sources)
+    // The format choices use Ark's automatic naming. More options opens Ark's dialog.
+    QStringList arguments{QStringLiteral("--add")};
+    if (!format.isEmpty())
+        arguments << QStringLiteral("--autofilename") << format;
+    for (const QUrl &url : sources) {
+        if (!url.isLocalFile())
+            return false;
         arguments << url.toLocalFile();
+    }
 
-    return QProcess::startDetached(QStringLiteral("ark"), arguments,
-                                   KIO::upUrl(sources.first()).toLocalFile());
+    const QString working = KIO::upUrl(sources.first()).toLocalFile();
+    if (!window)
+        return QProcess::startDetached(QStringLiteral("ark"), arguments, working);
+
+    // Watched rather than detached, so the window hears when Ark is done:
+    // a progress dialog would need Ark's own accounting, but a line in
+    // the details pane costs the process nothing it does not already do.
+    auto *process = new QProcess(window);
+    process->setWorkingDirectory(working);
+    if (auto *pane = window->findChild<DetailsPane *>())
+        pane->showMessage(translate("Creating the archive..."));
+    QObject::connect(process, &QProcess::finished, window,
+                     [window, process](int exitCode, QProcess::ExitStatus status) {
+        process->deleteLater();
+        if (auto *pane = window->findChild<DetailsPane *>()) {
+            pane->showMessage(exitCode == 0 && status == QProcess::NormalExit
+                                  ? translate("Archive created.")
+                                  : translate("Creating the archive failed."));
+        }
+    });
+    process->start(QStringLiteral("ark"), arguments);
+    return true;   // canCompress() has already found the program
 }
 
 void createFolder(const QUrl &parentDir, const QString &name, QWidget *window)
@@ -590,8 +638,12 @@ void copyPathToClipboard(const QList<KFileItem> &items)
     paths.reserve(items.size());
     for (const KFileItem &item : items) {
         // A local file yields a plain path, and remote locations keep their
-        // full form, having no path to prefer
-        paths.append(item.url().toDisplayString(QUrl::PreferLocalFile));
+        // full form, having no path to prefer. Each line is quoted, as
+        // Explorer quotes them, so a path with spaces pastes as one
+        // argument; the single-folder menu keeps its plain copy.
+        paths.append(QLatin1Char('"')
+                     + item.url().toDisplayString(QUrl::PreferLocalFile)
+                     + QLatin1Char('"'));
     }
     QApplication::clipboard()->setText(paths.join(QLatin1Char('\n')));
 }
@@ -655,21 +707,12 @@ void showProperties(const QList<KFileItem> &items, QWidget *window)
     if (items.isEmpty())
         return;
 
-    // Ours covers a single local file or folder so far, and a drive's root
-    // keeps KDE's until it has Win7's pie chart, everything else going to KDE
-    if (items.size() == 1) {
-        const KFileItem &item = items.first();
-        const QString path = item.localPath();
-        const bool isLocal = item.url().isLocalFile();
-        const bool isDriveRoot =
-            QStorageInfo(path).rootPath() == QDir::cleanPath(path);
-
-        if (isLocal && !isDriveRoot) {
-            auto *dialog = new PropertiesDialog(item, window);
-            dialog->setAttribute(Qt::WA_DeleteOnClose);
-            dialog->show();
-            return;
-        }
+    // Remote items and mixed selections still use KDE's properties plugins.
+    if (items.size() == 1 && items.first().url().isLocalFile()) {
+        auto *dialog = new PropertiesDialog(items.first(), window);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->show();
+        return;
     }
 
     auto *dialog = new KPropertiesDialog(KFileItemList(items), window);

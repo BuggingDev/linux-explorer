@@ -3,12 +3,14 @@
 #include "OptionsDialog.h"
 #include "SearchQuery.h"
 #include "Settings.h"
+#include "ViewPosition.h"
 
 #include <QDBusAbstractAdaptor>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
+#include <QMap>
 #include <QMainWindow>
 #include <QPointer>
 #include <QSoundEffect>
@@ -22,6 +24,7 @@
 
 class ComputerModel;
 class ComputerView;
+class CollectionView;
 class DetailsPane;
 class DirectoryModel;
 class FileView;
@@ -39,6 +42,7 @@ class QDragMoveEvent;
 class QDropEvent;
 class QMenu;
 class QMimeData;
+class QMouseEvent;
 class QSplitter;
 class QStackedWidget;
 class QTimer;
@@ -133,6 +137,16 @@ protected:
     void changeEvent(QEvent *event) override;
 
 private:
+    bool handleItemMouse(QObject *watched, QMouseEvent *mouse);
+    // The release of a consumed press is swallowed here; the timestamp
+    // keeps a release from an abandoned gesture from matching a stale slot
+    QPointer<QWidget> m_skipItemRelease;
+    qint64 m_skipItemReleaseAt = 0;
+    // A double click is two single clicks to a crumb, so the second of a
+    // pair of modifier clicks on the same crumb does nothing again
+    QUrl m_lastCrumbTarget;
+    qint64 m_lastCrumbAt = 0;
+
     void buildActions();
     void buildMenuBar();
     void buildNavigationBar();
@@ -156,6 +170,15 @@ private:
 
     void updateNotification();
     void setupShortcuts();
+    bool handleListKey(QWidget *focus, QKeyEvent *key);
+    // File commands with the navigation pane holding the keyboard, where
+    // the file view's own scoped actions cannot reach
+    bool handleNavKey(QWidget *focus, QKeyEvent *key);
+    // With the keyboard zoom keys, so the wheel and Ctrl+Plus agree
+    bool handleZoomKey(QWidget *focus, QKeyEvent *key);
+    void activateClassicMenu();
+    bool m_temporaryMenuBar = false;
+    bool m_altPressedAlone = false;
 
     // One segment of the address bar's trail, such as "Computer" or a folder
     struct Crumb {
@@ -171,11 +194,15 @@ private:
     Crumb driveFor(const QString &path) const;
 
     void setCrumbTrail(const QUrl &url);
+    void fitCrumbTrail();
     void clearPathLayout();
 
     // Win7 turns the address bar into an editable path field when clicked
     // anywhere that is not a crumb
     void beginPathEdit();
+    void submitAddress(bool newTab);
+    void openAddress(const QString &text, bool newTab);
+    void addPathActions(QMenu &menu, const QUrl &url, bool includeLocal = true);
     void endPathEdit();
 
     // On all three of Win7's keys, one of which also drops the typed addresses
@@ -184,6 +211,7 @@ private:
 
     // On all three of Win7's search keys
     void focusSearchBox();
+    void clearSearch();
 
     // Around the four stops, the pane, the address bar, the list and the search
     void cyclePanes(bool forward);
@@ -211,6 +239,10 @@ private:
     void showLocation(const QUrl &url);
     void navigateTo(const QUrl &url);
     void goBack();
+    void visitHistory(int index);
+    ViewPosition currentPosition() const;
+    void savePosition();
+    void restorePosition();
     void goForward();
     void goUp();
     void refresh();
@@ -260,6 +292,7 @@ private:
 
     // A desktop shortcut, the user's folders, and any removable drive
     void buildSendToMenu(QMenu *menu);
+    void addTransferMenus(QMenu &menu, const QList<QUrl> &sources, bool allowMove);
 
     // Also called when the listing ends, so a request naming something absent
     // does not leave the window waiting forever
@@ -317,10 +350,10 @@ private:
     // A navigation, the results being a real location with their own history
     // entry, so Back returns to the folder
     void startSearch();
+    void updateSearchFont();
 
-    // The typed filters over a search listing, balooScope adding the folder
-    // the indexed results are narrowed back to
-    void applySearchFilters(const SearchQuery &query, const QUrl &folder, bool balooScope);
+    // A search worker has already matched the term, including in file contents.
+    void applySearchFilters(const SearchQuery &query, const QUrl &location, bool matchName);
 
     // Shared by the search box and the search-again strip: picks Baloo for
     // a contents search with an index to ask, the walking worker otherwise
@@ -330,6 +363,9 @@ private:
 
     // Scrolling up steps towards the larger icons
     void zoomViewMode(int angleDelta);
+    void zoomBySteps(int steps);
+    void resetZoom();
+    void updateStatusBar();
 
     // Cached, since one selection change asks four separate handlers for it and
     // a rubber band drag reports a change per mouse move
@@ -348,6 +384,11 @@ private:
     // While the list shows drives its rows are devices rather than files and
     // the location is not a real one, so most file behaviour stands down
     bool isComputerView() const;
+    bool isCollectionView() const;
+    void ensureCollectionView();
+    void reloadCollection();
+    static void refreshCollections(const QUrl &location);
+    static void noteFile(const QUrl &url);
     bool isTrashView() const;
 
     // Like Computer the location is not a real one, and the window's file
@@ -359,8 +400,7 @@ private:
     struct TabState {
         QList<QUrl> history;
         int historyIndex = -1;
-        QList<QUrl> selection;
-        int scroll = -1;
+        QMap<int, ViewPosition> positions;
     };
 
     // The selected tab's live state is the window's own history and view, its
@@ -376,8 +416,11 @@ private:
     void newTab();
     void closeTab(int index);
     void closeOtherTabs(int index);
+    void closeTabsToLeft(int index);
     void closeTabsToRight(int index);
     void reopenClosedTab();
+    void reopenClosedTabAt(int index);
+    void addClosedTabsMenu(QMenu *parentMenu);
     void duplicateTab(int index);
     void moveTabToNewWindow(int index);
 
@@ -517,6 +560,7 @@ private:
     // directory model, with no column state bleeding across and nothing to
     // rebind afterwards
     QStackedWidget *m_stack = nullptr;
+    CollectionView *m_collection = nullptr;
 
     // The margin cannot go on the view itself, a stylesheet on a scroll area
     // pulling the whole view into the stylesheet engine
@@ -560,6 +604,8 @@ private:
     DetailsPane    *m_details = nullptr;
     PreviewPane    *m_previewPane = nullptr;
     QLineEdit      *m_searchBox = nullptr;
+    QAction        *m_searchIcon = nullptr;
+    QAction        *m_clearSearch = nullptr;
     QStringListModel *m_searchHistory = nullptr;
 
     // Shown under the command bar only while search results are up
@@ -585,10 +631,21 @@ private:
     // The crumb menu is given the arrow and has to look its folder up, where
     // the crumb links carry their own destination in the handler
     QHash<QObject *, QUrl> m_crumbArrows;
+    QHash<QObject *, QUrl> m_crumbLinks;
+    struct CrumbPart {
+        Crumb crumb;
+        QLabel *label;
+        QLabel *arrow;
+    };
+    QList<CrumbPart> m_crumbParts;
 
     QWidget     *m_commandBar = nullptr;
     QWidget *m_computerCommands = nullptr;
     QWidget *m_fileCommands = nullptr;
+    QWidget *m_sortButton = nullptr;
+    QWidget *m_viewButton = nullptr;
+    QWidget *m_revealButton = nullptr;
+    QAction *m_actReveal = nullptr;
 
     // Created once and shared by every menu and the command bar, so they cannot
     // disagree about a command's name or enabled state
@@ -604,9 +661,11 @@ private:
     QAction *m_actDelete = nullptr;
     QAction *m_actDeleteForever = nullptr;
     QAction *m_actRename = nullptr;
-    QAction *m_actShare = nullptr;
+    QAction *m_actNewFolder = nullptr;
+    QAction *m_actOpenControlPanel = nullptr;
     QAction *m_actProperties = nullptr;
     QAction *m_actUndo = nullptr;
+    QAction *m_actRedo = nullptr;
     QAction *m_actSelectAll = nullptr;
     QAction *m_actInvertSelection = nullptr;
     QAction *m_actRefresh = nullptr;
@@ -636,6 +695,7 @@ private:
     QAction *m_actGoControlPanel = nullptr;
 
     QWidget *m_newButton = nullptr;
+    QWidget *m_shareButton = nullptr;
 
     QActionGroup *m_viewModeGroup = nullptr;
     QActionGroup *m_sortGroup = nullptr;
@@ -668,6 +728,7 @@ private:
 
     QString m_freeSpace;
     QUrl    m_freeSpaceUrl;
+    QLabel *m_statusLabel = nullptr;
 
     // Navigating away abandons the query rather than leaving it running against
     // a mount that may never answer
@@ -682,6 +743,7 @@ private:
 
     QList<QUrl> m_history;
     int         m_historyIndex = -1;
+    QMap<int, ViewPosition> m_positions;
 
     // Whether the window is laid out for the Control Panel, and what the user
     // had showing before it was, the panes being put back on the way out

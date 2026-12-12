@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QList>
 #include <QPoint>
 #include <QString>
 #include <QStringList>
@@ -103,10 +104,55 @@ void setRestoreFolderWindows(bool restore);
 QStringList libraryFolders(const QString &library);
 void setLibraryFolders(const QString &library, const QStringList &paths);
 
+// The folder a library saves new files into, where the user promoted one of
+// the included folders over the XDG default; empty for the XDG folder
+QString libraryDefaultFolder(const QString &library);
+void setLibraryDefaultFolder(const QString &library, const QString &path);
+
+// Navigation pane branches left expanded, by url
+QList<QUrl> expandedNavFolders();
+void setExpandedNavFolders(const QList<QUrl> &urls);
+
+// Folder Options, View, display the full path in the title bar
+bool fullPathInTitle();
+void setFullPathInTitle(bool show);
+
+// Folder Options, View, show the status bar under the details pane
+bool showStatusBar();
+void setShowStatusBar(bool show);
+
+// The preview and details panes as the user left them; the details pane
+// starts shown, as it always has
+bool previewPaneVisible();
+void setPreviewPaneVisible(bool show);
+bool detailsPaneVisible();
+void setDetailsPaneVisible(bool show);
+
+// Defaults Apply to Folders puts on every folder: a sort column (-1 for
+// none chosen), its order, and a group column (-1 for none)
+int defaultSortColumn();
+void setDefaultSortColumn(int column);
+int defaultSortOrder();
+void setDefaultSortOrder(int order);
+int defaultGroupColumn();
+void setDefaultGroupColumn(int column);
+
 // Folder Options, General, the folders used most listed in Favorites after the
 // pinned ones, as Windows 10 and 11 list them under Quick access
 bool showFrequentFolders();
 void setShowFrequentFolders(bool show);
+bool openOnHome();
+void setOpenOnHome(bool on);
+bool rememberFiles();
+void setRememberFiles(bool on);
+QStringList recentFiles();
+void rememberFile(const QUrl &url);
+void forgetFiles(const QStringList &paths);
+void clearHistory();
+QStringList favoriteFiles();
+void setFavoriteFiles(const QStringList &paths, bool favorite);
+QStringList galleryFolders();
+void setGalleryFolders(const QStringList &paths);
 
 // Folder Options, General, single click to open an item, applied by the file
 // view directly so the desktop's own setting cannot override it

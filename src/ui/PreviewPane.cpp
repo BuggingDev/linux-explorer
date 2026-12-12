@@ -1,4 +1,5 @@
 #include "PreviewPane.h"
+#include "FolderIcons.h"
 #include "Win7Format.h"
 #include "aero/text.h"
 #include "aero/artwork.h"
@@ -88,15 +89,15 @@ void PreviewPane::setItems(const QList<KFileItem> &items)
     const KFileItem &item = items.first();
     m_pending = item.url();
 
-    QString detail = item.mimeComment();
+    QString detail = item.isDir() ? tr("File folder") : item.mimeComment();
     if (!item.isDir())
-        detail = QStringLiteral("%1  •  %2").arg(item.mimeComment(),
+        detail = QStringLiteral("%1  •  %2").arg(detail,
                                                  Win7Format::byteSize(item.size()));
     m_name->setText(item.text());
     m_detail->setText(detail);
 
     // Up immediately so the pane is never blank while the preview renders
-    m_image->setPixmap(QIcon::fromTheme(item.iconName()).pixmap(64, 64));
+    m_image->setPixmap(FolderIcons::forItem(item).pixmap(64, 64));
 
     const QSize previewSize(kPreviewSize, kPreviewSize);
     auto *job = new KIO::PreviewJob(KFileItemList({item}), previewSize);

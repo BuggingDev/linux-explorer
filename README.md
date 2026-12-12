@@ -25,9 +25,35 @@ This fork changes linux-explorer to look more like Windows 7:
   "0 bytes free of 96.8 MB".
 - The details pane shows the computer's Workgroup, Processor and Memory. For a
   selected drive it shows Space used, Space free, Total size and File system.
-- The navigation pane shows Favorites (Desktop, Downloads, Recent Places),
+- The navigation pane shows Favorites (Home, Gallery, Desktop, Downloads, Recent Places),
   Libraries (Documents, Music, Pictures, Videos), Computer and Network.
-- Win+E opens Explorer on the Computer page.
+- Win+E opens Computer by default. To start on Home, choose **Organize >
+  Folder and search options > General** and enable **Open File Explorer to Home**.
+- Home lists Quick access folders, favorite files and the last 25 local files
+  opened in Explorer. Right-click a local file to add it to Favorites.
+  The Privacy controls in Folder Options let you stop recording files or
+  clear history while keeping favorites.
+- Gallery shows pictures in the Pictures folder and its subfolders, newest
+  modification first. Use **Manage folders** to include or remove sources
+  without moving the pictures. Filter by month, type in the search box,
+  or hold Ctrl and scroll to resize the thumbnails.
+- Middle-click a parent folder in the address bar to open a tab. Drop files
+  on a parent folder to use the usual copy, move and link actions.
+  In a narrow window the first arrow lists hidden parent folders.
+- When tabs overflow, use the arrow next to **+** to pick any open tab.
+  Dragging a selection shows the grabbed item's icon and the number of files.
+- **Copy to** and **Move to** offer open tabs, Quick access and a folder picker.
+  These commands use KIO and support Undo.
+- Back and Forward remember filters, selections and scroll positions for
+  recent locations. Tabs also remember the month selected in Gallery.
+  Going up one folder selects the folder you just left.
+- Choose **Recently closed tabs** from File or the tab context menu to
+  restore a specific tab with its history and filter. Each window remembers
+  up to 25 closed tabs. **Clear closed tabs** forgets that window's list.
+  Right-click a tab to close all tabs to its left or right.
+- The address bar accepts quoted paths and paths relative to the current
+  folder. On WSL, paste a Windows path or choose **Copy as Windows path**
+  for a local file, folder or tab. Conversion uses `wslpath`.
 - The search box understands Win7-style filters (`kind:image`, `ext:pdf`,
   `size:>10MB`, `date:week`) and remembers recent searches. A contents
   search goes to the Baloo index when there is one.
@@ -90,7 +116,7 @@ You don't need these, but some features won't work without them:
 `git` for change badges on repository files\
 `kio-extras` for searching subfolders and opening zip files like folders\
 `kio-admin` for Open as Administrator\
-`ark` for Send to > Compressed (zipped) folder\
+`ark` for Compress to (ZIP, 7z, TAR and more options) and Send to > Compressed (zipped) folder\
 `ffmpegthumbs` and `kdegraphics-thumbnailers` for video, PDF and RAW thumbnails\
 `kdenetwork-filesharing` for browsing Samba shares\
 `polkit` for uninstalling programs from the Control Panel\
@@ -134,6 +160,12 @@ xdg-mime default linux-explorer.desktop inode/directory
 | <kbd>F6</kbd> / <kbd>Shift</kbd>+<kbd>F6</kbd> | Move between panes |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>1</kbd>..<kbd>8</kbd> | Change the view, or <kbd>Ctrl</kbd>+scroll |
 | <kbd>Alt</kbd>+<kbd>P</kbd> / <kbd>Alt</kbd>+<kbd>Enter</kbd> | Preview pane / properties |
+| <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> | Toggle the details pane |
+| <kbd>Alt</kbd>+<kbd>Home</kbd> | Open Home |
+| <kbd>Ctrl</kbd>+<kbd>Enter</kbd> in the address bar | Open a folder in a new tab or reveal a file in a new tab |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>K</kbd> | Duplicate the current tab |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> in the file list | Copy selected paths, or the current folder path if nothing is selected |
+| <kbd>Esc</kbd> in the search box | Clear the filter or return from search results |
 
 ## Command line
 

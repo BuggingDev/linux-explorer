@@ -1,5 +1,9 @@
 #include "PropertiesDialog.h"
+#include "DriveLabel.h"
+#include "DiskUsageDialog.h"
+#include "FolderIcons.h"
 #include "MessageBoxes.h"
+#include "Win7Format.h"
 #include "aero/text.h"
 
 #include "Settings.h"
@@ -10,13 +14,16 @@
 #include <KIO/FileUndoManager>
 #include <KIO/Global>
 #include <KOpenWithDialog>
+#include <KPropertiesDialog>
 
 #ifdef EXPLORER_HAS_FILEMETADATA
 #include <KFileMetaData/ExtractorCollection>
 #include <KFileMetaData/SimpleExtractionResult>
 #endif
 
+#include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
 #include <QDateTime>
 #include <QDir>
@@ -32,11 +39,14 @@
 #include <QLocale>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QPainter>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QShortcut>
 #include <QStandardPaths>
+#include <QStorageInfo>
 #include <QTabWidget>
 #include <QTextStream>
 #include <QTimer>
@@ -44,7 +54,7 @@
 #include <QtConcurrentRun>
 
 #include <algorithm>
-#include <cmath>
+#include <optional>
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -73,39 +83,47 @@ constexpr auto kSeparatorColor = "#A0A0A0";
 // relaying out the labels on every file the walk passes
 constexpr int kCountInterval = 150;
 
+const QColor kUsedColor(0, 0, 211);
+const QColor kFreeColor(210, 0, 210);
+
+// The same space available to the user as in Computer. The cylinder is
+// drawn in logical pixels, so its outline stays sharp on a scaled desktop.
+class DriveChart final : public QWidget {
+public:
+    explicit DriveChart(qreal usedFraction)
+        : m_usedAngle(qRound(usedFraction * 360 * 16))
+    {
+        setFixedSize(212, 112);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        for (int offset = 14; offset >= 0; --offset) {
+            const QRectF oval(1, 1 + offset, width() - 2, height() - 16);
+            painter.setBrush(offset ? kFreeColor.darker(160) : kFreeColor);
+            painter.drawEllipse(oval);
+            painter.setBrush(offset ? kUsedColor.darker(160) : kUsedColor);
+            painter.drawPie(oval, 90 * 16, -m_usedAngle);
+        }
+        painter.setPen(QColor(40, 20, 60));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawEllipse(QRectF(1, 1, width() - 2, height() - 16));
+    }
+
+private:
+    int m_usedAngle;
+};
+
 // Win7 writes a size as "10,1 MB (10 629 632 bytes)"
 QString sizeText(KIO::filesize_t bytes)
 {
-    if (bytes == 0) {
-        return QObject::tr("0 bytes");
-    }
-    if (bytes < 1024) {
-        return QObject::tr("%1 bytes (%1 bytes)").arg(bytes);
-    }
-
-    double value = bytes;
-    const QStringList units = {QObject::tr("KB"), QObject::tr("MB"), QObject::tr("GB"), QObject::tr("TB")};
-    int unit = 0;
-    value = value / 1024;
-    while (value >= 1024) {
-        value = value / 1024;
-        unit++;
-    }
-
-    int decimals = 0;
-    if (value <10) {
-        decimals = 2;
-    } else if (value <100) {
-        decimals = 1;
-    } else { 
-        decimals = 0;
-    }
-
-    const double factor = std::pow(10, decimals);
-    value = std::floor(value * factor) / factor;
-    const QString number = QLocale::system().toString(value, 'f', decimals);
-    const QString shortText = QObject::tr("%1 %2").arg(number).arg(units[unit]);
-
+    const QString shortText = Win7Format::byteSize(bytes);
+    if (bytes < 1024)
+        return shortText;
     const QString exact = QLocale::system().toString(qulonglong(bytes));
     return QObject::tr("%1 (%2 bytes)").arg(shortText, exact);
 }
@@ -155,7 +173,8 @@ QString typeText(const KFileItem &item)
 QLabel *valueLabel(const QString &text)
 {
     QLabel *value = Aero::label(text);
-    value->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    value->setTextFormat(Qt::PlainText);
+    value->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
     return value;
 }
 
@@ -164,17 +183,6 @@ QCheckBox *check(const QString &text)
     auto *box = new QCheckBox(text);
     Aero::setPointSize(box, 9);
     return box;
-}
-
-// On Linux a file is hidden when its name starts with a dot, so ticking
-// Hidden turns "notes.txt" into ".notes.txt" and unticking it turns it back
-QString hiddenName(const QString &name, bool hidden)
-{
-    if (hidden) {
-        return "."+name;
-    } else {
-        return name.mid(1);
-    }
 }
 
 // The folder's own .directory desktop entry, the Customize tab's storage:
@@ -455,7 +463,7 @@ PropertiesDialog::PropertiesDialog(const KFileItem &item, QWidget *parent)
 {
     // Win7 names the window after the file, as in "Notes.txt Properties"
     setWindowTitle(tr("%1 Properties").arg(item.name()));
-    setWindowIcon(QIcon::fromTheme(item.iconName()));
+    setWindowIcon(FolderIcons::forItem(item));
 
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(7, 7, 7, 9);
@@ -463,12 +471,30 @@ PropertiesDialog::PropertiesDialog(const KFileItem &item, QWidget *parent)
 
     auto *tabs = new QTabWidget;
     Aero::setPointSize(tabs, 9);
-    tabs->addTab(buildGeneralTab(), tr("General"));
-    tabs->addTab(buildDetailsTab(), tr("Details"));
-    if (m_item.isDir())
-        tabs->addTab(buildCustomizeTab(), tr("Customize"));
-    tabs->addTab(buildSecurityTab(), tr("Security"));
-    tabs->addTab(buildPreviousVersionsTab(), tr("Previous Versions"));
+    const bool folder = m_item.isDir() && m_item.url().isLocalFile();
+    const QStorageInfo volume = folder ? QStorageInfo(item.localPath()) : QStorageInfo();
+    const bool drive = folder && volume.rootPath() == QDir::cleanPath(item.localPath());
+    tabs->addTab(drive ? buildDriveTab(volume) : buildGeneralTab(), tr("&General"));
+    // Opening General must not also start a metadata extractor, getfacl and
+    // a snapshot search. Each of those pages is built on its first visit.
+    const auto addPage = [this, tabs](const QString &title, QWidget *(PropertiesDialog::*build)()) {
+        auto *page = new QWidget;
+        tabs->addTab(page, title);
+        connect(tabs, &QTabWidget::currentChanged, page, [this, tabs, page, build](int index) {
+            if (tabs->widget(index) != page || page->layout())
+                return;
+            auto *layout = new QVBoxLayout(page);
+            layout->setContentsMargins(0, 0, 0, 0);
+            layout->addWidget((this->*build)());
+        });
+    };
+    addPage(tr("&Security"), &PropertiesDialog::buildSecurityTab);
+    if (!drive) {
+        addPage(tr("&Details"), &PropertiesDialog::buildDetailsTab);
+        addPage(tr("Previous &Versions"), &PropertiesDialog::buildPreviousVersionsTab);
+        if (folder)
+            tabs->addTab(buildCustomizeTab(), tr("C&ustomize"));
+    }
     root->addWidget(tabs, 1);
 
     auto *buttons = new QHBoxLayout;
@@ -478,7 +504,7 @@ PropertiesDialog::PropertiesDialog(const KFileItem &item, QWidget *parent)
 
     m_ok = new QPushButton(tr("OK"));
     m_cancel = new QPushButton(tr("Cancel"));
-    m_apply = new QPushButton(tr("Apply"));
+    m_apply = new QPushButton(tr("&Apply"));
     m_ok->setDefault(true);
     // Win7 starts with Apply greyed and enables it once something is touched
     m_apply->setEnabled(false);
@@ -489,15 +515,42 @@ PropertiesDialog::PropertiesDialog(const KFileItem &item, QWidget *parent)
     }
     root->addLayout(buttons);
 
+    connect(m_cancel, &QPushButton::clicked, this, &QDialog::reject);
+    setFixedSize(kDialogWidth, kDialogHeight);
+
+    auto *copyPath = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C), this);
+    connect(copyPath, &QShortcut::activated, this, [this] {
+        // Quoted, as on the clipboard in Explorer, so a path with spaces
+        // pastes as one argument.
+        QApplication::clipboard()->setText(
+            QStringLiteral("\"%1\"").arg(m_item.localPath()));
+    });
+    if (drive) {
+        connect(m_ok, &QPushButton::clicked, this, &QDialog::accept);
+        return;
+    }
     connect(m_ok, &QPushButton::clicked, this, [this] {
         applyChanges(true);
     });
-    connect(m_cancel, &QPushButton::clicked, this, &QDialog::reject);
     connect(m_apply, &QPushButton::clicked, this, [this] {
         applyChanges(false);
     });
 
-    const auto touched = [this] { m_apply->setEnabled(true); };
+    auto *rename = new QShortcut(QKeySequence(Qt::Key_F2), this);
+    connect(rename, &QShortcut::activated, this, [this, tabs] {
+        tabs->setCurrentIndex(0);
+        m_name->setFocus();
+        const int dot = m_name->text().lastIndexOf(QLatin1Char('.'));
+        m_name->setSelection(0, !m_item.isDir() && dot > 0 ? dot : m_name->text().size());
+    });
+
+    const auto touched = [this] {
+        const bool customize = m_templateCombo && (m_templateCombo->currentIndex() != m_originalTemplate
+            || m_iconCombo->currentIndex() != m_originalIcon);
+        const bool readOnly = !m_item.isWritable();
+        m_apply->setEnabled(m_ok->isEnabled() && (customize || m_name->text() != m_item.name()
+            || m_hidden->isChecked() != m_item.isHidden() || m_readOnly->isChecked() != readOnly));
+    };
     connect(m_readOnly, &QCheckBox::toggled, this, touched);
     connect(m_hidden, &QCheckBox::toggled, this, touched);
     connect(m_name, &QLineEdit::textEdited, this, touched);
@@ -506,15 +559,12 @@ PropertiesDialog::PropertiesDialog(const KFileItem &item, QWidget *parent)
         connect(m_iconCombo, &QComboBox::currentIndexChanged, this, touched);
         connect(m_iconCombo, &QComboBox::currentIndexChanged, this, [this](int) {
             const QString icon = m_iconCombo->currentData().toString();
-            m_iconPreview->setPixmap(QIcon::fromTheme(
-                icon.isEmpty() ? m_item.iconName() : icon,
-                QIcon::fromTheme(m_item.iconName())).pixmap(32, 32));
+            m_iconPreview->setPixmap((icon.isEmpty() ? windowIcon()
+                : QIcon::fromTheme(icon, windowIcon())).pixmap(32, 32));
         });
     }
 
-    setFixedSize(kDialogWidth, kDialogHeight);
-
-    if (m_item.isDir())
+    if (folder)
         startCounting();
 }
 
@@ -524,6 +574,96 @@ PropertiesDialog::~PropertiesDialog()
     // the walk running with nobody to read the answer
     if (m_sizeJob)
         m_sizeJob->kill();
+}
+
+QWidget *PropertiesDialog::buildDriveTab(const QStorageInfo &volume)
+{
+    QString name = volume.name();
+    if (name.isEmpty()) {
+        const QString device = QFileInfo(QFile::decodeName(volume.device())).fileName();
+        name = device.isEmpty() ? tr("Local Disk") : tr("Local Disk (%1)").arg(device);
+    }
+    for (const auto &windows : DriveLabel::mountedWindowsDrives()) {
+        if (QDir::cleanPath(windows.url.toLocalFile()) == volume.rootPath()) {
+            name = windows.name;
+            break;
+        }
+    }
+    setWindowTitle(tr("%1 Properties").arg(name));
+    setWindowIcon(QIcon::fromTheme(QStringLiteral("drive-harddisk"), windowIcon()));
+
+    auto *page = new QWidget;
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(kTabMargin, 12, kTabMargin, kTabMargin);
+    layout->setSpacing(9);
+    auto *header = new QHBoxLayout;
+    auto *icon = new QLabel;
+    icon->setPixmap(windowIcon().pixmap(32, 32));
+    icon->setFixedWidth(kLabelColumnWidth);
+    header->addWidget(icon);
+    auto *label = new QLineEdit(name);
+    label->setReadOnly(true);
+    label->setCursorPosition(0);
+    header->addWidget(label, 1);
+    layout->addLayout(header);
+    layout->addWidget(Aero::hairline(kSeparatorColor));
+
+    auto *info = new QGridLayout;
+    info->setHorizontalSpacing(kColumnGap);
+    int row = 0;
+    addRow(info, row, tr("Location:"), volume.rootPath());
+    addRow(info, row, tr("File system:"), QString::fromLatin1(volume.fileSystemType()).toUpper());
+    layout->addLayout(info);
+    layout->addWidget(Aero::hairline(kSeparatorColor));
+
+    const qint64 total = volume.bytesTotal();
+    const qint64 available = volume.bytesAvailable();
+    if (volume.isReady() && total > 0 && available >= 0 && available <= total) {
+        auto *sizes = new QGridLayout;
+        sizes->setHorizontalSpacing(7);
+        sizes->setVerticalSpacing(7);
+        sizes->setColumnStretch(2, 1);
+        const auto addSize = [sizes](int index, const QColor &color, const QString &key, qint64 bytes) {
+            if (color.isValid()) {
+                QPixmap swatch(14, 14);
+                swatch.fill(color);
+                auto *square = new QLabel;
+                square->setPixmap(swatch);
+                sizes->addWidget(square, index, 0);
+            }
+            sizes->addWidget(Aero::label(key), index, 1);
+            const QString exact = tr("%1 bytes").arg(QLocale::system().toString(bytes));
+            sizes->addWidget(valueLabel(exact), index, 2, Qt::AlignRight);
+            sizes->addWidget(valueLabel(Win7Format::byteSize(bytes)), index, 3, Qt::AlignRight);
+        };
+        addSize(0, kUsedColor, tr("Used space:"), total - available);
+        addSize(1, kFreeColor, tr("Free space:"), available);
+        sizes->addWidget(Aero::hairline(kSeparatorColor), 2, 0, 1, 4);
+        addSize(3, QColor(), tr("Capacity:"), total);
+        layout->addLayout(sizes);
+        auto *chart = new DriveChart(qreal(total - available) / total);
+        chart->setToolTip(Win7Format::freeOf(available, total));
+        layout->addWidget(chart, 0, Qt::AlignHCenter);
+    } else {
+        layout->addWidget(Aero::label(tr("Disk space information is unavailable.")));
+    }
+    layout->addStretch();
+    auto *buttons = new QHBoxLayout;
+    auto *usage = new QPushButton(tr("Disk &usage..."));
+    auto *advanced = new QPushButton(tr("&More properties..."));
+    buttons->addStretch();
+    buttons->addWidget(usage);
+    buttons->addWidget(advanced);
+    layout->addLayout(buttons);
+    connect(usage, &QPushButton::clicked, this, [this] {
+        DiskUsageDialog dialog(m_item.url(), this);
+        dialog.exec();
+    });
+    connect(advanced, &QPushButton::clicked, this, [this] {
+        KPropertiesDialog dialog(KFileItemList{m_item}, this);
+        dialog.exec();
+    });
+    return page;
 }
 
 QWidget *PropertiesDialog::buildGeneralTab()
@@ -573,6 +713,7 @@ QWidget *PropertiesDialog::buildGeneralTab()
     // a little to the right of the values under it
     location->setTextMargins(-2, 0, 0, 0);
     location->setCursorPosition(0);
+    location->setToolTip(parentFolder.toHtmlEscaped());
     grid->addWidget(Aero::label(tr("Location:")), row, 0,
                     Qt::AlignLeft | Qt::AlignTop);
     grid->addWidget(location, row, 1, Qt::AlignTop);
@@ -612,9 +753,9 @@ QWidget *PropertiesDialog::buildGeneralTab()
 
     // On Linux, read-only is whether you may write to it, and hidden is a
     // name starting with a dot
-    m_readOnly = check(tr("Read-only"));
+    m_readOnly = check(tr("&Read-only"));
     m_readOnly->setChecked(!m_item.isWritable());
-    m_hidden = check(tr("Hidden"));
+    m_hidden = check(tr("&Hidden"));
     m_hidden->setChecked(m_item.isHidden());
 
     // Only the owner may change a file's permissions, and hiding renames it,
@@ -659,6 +800,22 @@ QWidget *PropertiesDialog::buildDetailsTab()
     m_detailsGrid->setVerticalSpacing(8);
     m_detailsGrid->setColumnMinimumWidth(0, kLabelColumnWidth + 36);
     m_detailsGrid->setColumnStretch(1, 1);
+    m_detailsGrid->setAlignment(Qt::AlignTop);
+
+    int firstDetail = 0;
+    const QFileInfo info(m_item.localPath());
+    auto *name = addRow(m_detailsGrid, firstDetail, tr("Name:"), m_item.name());
+    connect(this, &QWidget::windowTitleChanged, name, [this, name] {
+        name->setText(m_item.name());
+    });
+    addRow(m_detailsGrid, firstDetail, tr("Folder path:"), info.absolutePath());
+    addRow(m_detailsGrid, firstDetail, tr("Type:"), typeText(m_item));
+    if (info.lastModified().isValid())
+        addRow(m_detailsGrid, firstDetail, tr("Date modified:"), dateText(info.lastModified()));
+    if (!info.owner().isEmpty())
+        addRow(m_detailsGrid, firstDetail, tr("Owner:"), info.owner());
+    if (info.isSymLink())
+        addRow(m_detailsGrid, firstDetail, tr("Target:"), info.symLinkTarget());
 
     auto *scroll = new QScrollArea;
     scroll->setWidget(holder);
@@ -669,36 +826,37 @@ QWidget *PropertiesDialog::buildDetailsTab()
     m_detailsStatus = Aero::label(tr("Reading details..."));
     layout->addWidget(m_detailsStatus);
 
-    const auto fillRows = [this](const QStringList &rows) {
-        int row = 0;
+    const auto fillRows = [this, firstDetail](const QStringList &rows) {
+        int row = firstDetail;
         for (const QString &entry : rows) {
-            const QStringList parts = entry.split(QLatin1Char('\t'));
-            if (parts.size() == 2)
-                addRow(m_detailsGrid, row, parts.first() + QLatin1Char(':'),
-                       parts.last());
+            const int split = entry.indexOf(QLatin1Char('\t'));
+            if (split > 0)
+                addRow(m_detailsGrid, row, entry.left(split) + QLatin1Char(':'), entry.mid(split + 1));
         }
-        if (row == 0) {
-            m_detailsStatus->setText(
-                tr("No additional details are available for this file."));
-        } else {
-            m_detailsStatus->hide();
-        }
+        m_detailsStatus->hide();
     };
 
     if (m_item.isDir() || !m_item.isLocalFile()) {
-        m_detailsStatus->setText(tr("Details are available for files."));
+        m_detailsStatus->hide();
         return page;
     }
 
 #ifdef EXPLORER_HAS_FILEMETADATA
     const QString path = m_item.localPath();
     const QString mime = m_item.mimetype();
-    auto *watcher = new QFutureWatcher<QStringList>(this);
-    connect(watcher, &QFutureWatcher<QStringList>::finished, this,
-            [this, watcher, fillRows] {
-        const QStringList rows = watcher->result();
+    // Not parented to the dialog: closing the dialog while the extraction
+    // is still running must not destroy the watcher under its live future.
+    // The watcher owns itself and deletes itself when the future lands; a
+    // QPointer says whether there is still a dialog to fill.
+    auto *watcher = new QFutureWatcher<QStringList>;
+    const QPointer<PropertiesDialog> self(this);
+    connect(watcher, &QFutureWatcher<QStringList>::finished, watcher,
+            [watcher, self, fillRows] {
+        if (self) {
+            const QStringList rows = watcher->result();
+            fillRows(rows);
+        }
         watcher->deleteLater();
-        fillRows(rows);
     });
     watcher->setFuture(QtConcurrent::run([path, mime] {
         return extractDetailRows(path, mime);
@@ -716,8 +874,6 @@ QWidget *PropertiesDialog::buildDetailsTab()
                     .arg(size.height());
     }
     fillRows(rows);
-    if (rows.isEmpty())
-        m_detailsStatus->setText(tr("Install KFileMetaData to see more details."));
 #endif
     return page;
 }
@@ -758,6 +914,7 @@ QWidget *PropertiesDialog::buildCustomizeTab()
         m_templateCombo->addItem(tr(entry.label), QLatin1String(entry.id));
     const int templateIndex = m_templateCombo->findData(templateId);
     m_templateCombo->setCurrentIndex(templateIndex >= 0 ? templateIndex : 0);
+    m_originalTemplate = m_templateCombo->currentIndex();
     grid->addWidget(m_templateCombo, row, 0, 1, 2);
     ++row;
 
@@ -769,9 +926,8 @@ QWidget *PropertiesDialog::buildCustomizeTab()
     m_iconPreview = new QLabel;
     m_iconPreview->setFixedSize(32, 32);
     m_iconPreview->setAlignment(Qt::AlignCenter);
-    m_iconPreview->setPixmap(QIcon::fromTheme(
-        iconName.isEmpty() ? m_item.iconName() : iconName,
-        QIcon::fromTheme(m_item.iconName())).pixmap(32, 32));
+    m_iconPreview->setPixmap((iconName.isEmpty() ? windowIcon()
+        : QIcon::fromTheme(iconName, windowIcon())).pixmap(32, 32));
     grid->addWidget(m_iconPreview, row, 0, Qt::AlignLeft | Qt::AlignTop);
 
     m_iconCombo = new QComboBox;
@@ -793,6 +949,7 @@ QWidget *PropertiesDialog::buildCustomizeTab()
         m_iconCombo->addItem(tr(entry.name), QLatin1String(entry.icon));
     const int iconIndex = m_iconCombo->findData(iconName);
     m_iconCombo->setCurrentIndex(iconIndex >= 0 ? iconIndex : 0);
+    m_originalIcon = m_iconCombo->currentIndex();
     grid->addWidget(m_iconCombo, row, 1);
     ++row;
     grid->setRowStretch(row, 1);
@@ -805,6 +962,13 @@ bool PropertiesDialog::applyCustomize()
     if (!m_item.isDir() || !m_templateCombo || !m_iconCombo)
         return true;
 
+    // OK after inspecting a folder must not create .directory or change its
+    // view. Preserve an existing custom icon when only the template changed.
+    const bool templateChanged = m_templateCombo->currentIndex() != m_originalTemplate;
+    const bool iconChanged = m_iconCombo->currentIndex() != m_originalIcon;
+    if (!templateChanged && !iconChanged)
+        return true;
+
     const QString templateId = m_templateCombo->currentData().toString();
     Settings::ViewMode mode = Settings::ViewMode::MediumIcons;
     if (templateId == QLatin1String("pictures")
@@ -813,13 +977,12 @@ bool PropertiesDialog::applyCustomize()
     else if (templateId == QLatin1String("documents")
              || templateId == QLatin1String("music"))
         mode = Settings::ViewMode::Details;
-    Settings::setViewModeFor(m_item.url(), mode);
-
     QHash<QString, QString> entries;
     entries.insert(QStringLiteral("Type"), QStringLiteral("Directory"));
-    entries.insert(QStringLiteral("ExplorerTemplate"), templateId);
-    entries.insert(QStringLiteral("Icon"),
-                   m_iconCombo->currentData().toString());
+    if (templateChanged)
+        entries.insert(QStringLiteral("ExplorerTemplate"), templateId);
+    if (iconChanged)
+        entries.insert(QStringLiteral("Icon"), m_iconCombo->currentData().toString());
     if (!writeDirectoryEntries(m_item.localPath(), entries)) {
         MessageBoxes::showError(
             this, tr("Error Applying Folder Settings"),
@@ -827,6 +990,10 @@ bool PropertiesDialog::applyCustomize()
                 .arg(m_item.localPath()));
         return false;
     }
+    if (templateChanged)
+        Settings::setViewModeFor(m_item.url(), mode);
+    m_originalTemplate = m_templateCombo->currentIndex();
+    m_originalIcon = m_iconCombo->currentIndex();
     return true;
 }
 
@@ -901,7 +1068,8 @@ QWidget *PropertiesDialog::buildPreviousVersionsTab()
     layout->addLayout(buttons);
 
     connect(m_versionsList, &QListWidget::itemSelectionChanged, this, [this] {
-        m_restoreVersion->setEnabled(m_versionsList->currentItem() != nullptr);
+        auto *selected = m_versionsList->currentItem();
+        m_restoreVersion->setEnabled(selected && !selected->data(Qt::UserRole).toString().isEmpty());
     });
 
     connect(m_restoreVersion, &QPushButton::clicked, this, [this] {
@@ -909,6 +1077,8 @@ QWidget *PropertiesDialog::buildPreviousVersionsTab()
         if (!selected)
             return;
         const QString snapshotPath = selected->data(Qt::UserRole).toString();
+        if (snapshotPath.isEmpty())
+            return;
         const int answer = QMessageBox::question(
             this, tr("Restore Previous Version"),
             tr("Replace the current version of %1 with the snapshot in\n%2?")
@@ -943,9 +1113,17 @@ QWidget *PropertiesDialog::buildPreviousVersionsTab()
     }
 
     const QString path = m_item.localPath();
-    auto *watcher = new QFutureWatcher<QStringList>(this);
-    connect(watcher, &QFutureWatcher<QStringList>::finished, this,
-            [this, watcher] {
+    // Unparented for the same reason as the Details tab's watcher: the
+    // dialog may be gone by the time the snapshot scan answers.
+    auto *watcher = new QFutureWatcher<QStringList>;
+    const QPointer<PropertiesDialog> self(this);
+    connect(watcher, &QFutureWatcher<QStringList>::finished, watcher,
+            [watcher, self, this] {
+        // this is only touched under the guard, while the dialog lives
+        if (!self) {
+            watcher->deleteLater();
+            return;
+        }
         const QStringList rows = watcher->result();
         watcher->deleteLater();
         m_versionsList->clear();
@@ -974,13 +1152,14 @@ QWidget *PropertiesDialog::buildHeader()
     layout->setSpacing(kColumnGap);
 
     auto *icon = new QLabel;
-    icon->setPixmap(QIcon::fromTheme(m_item.iconName()).pixmap(32, 32));
+    icon->setPixmap(windowIcon().pixmap(32, 32));
     // As wide as the label column, so the name box lines up with the values
     icon->setFixedSize(kLabelColumnWidth, 32);
     icon->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     layout->addWidget(icon);
 
     m_name = new QLineEdit(m_item.name());
+    m_name->setToolTip(tr("F2 to edit the name. Ctrl+Shift+C to copy the full path."));
     Aero::setPointSize(m_name, 9);
     // Renaming needs the folder the item is in to be writable
     const QString folder = QFileInfo(m_item.localPath()).absolutePath();
@@ -1004,7 +1183,7 @@ QWidget *PropertiesDialog::buildOpensWith()
     m_opensWithName = Aero::label(QString());
     layout->addWidget(m_opensWithName, 1);
 
-    auto *change = new QPushButton(tr("Change..."));
+    auto *change = new QPushButton(tr("&Change..."));
     Aero::setPointSize(change, 9);
     change->setFixedSize(kButtonWidth, kButtonHeight);
     connect(change, &QPushButton::clicked,
@@ -1052,6 +1231,8 @@ QLabel *PropertiesDialog::addRow(QGridLayout *grid, int &row,
 {
     QLabel *keyLabel = Aero::label(key);
     QLabel *valueText = valueLabel(value);
+    if (grid == m_detailsGrid)
+        valueText->setWordWrap(true);
     grid->addWidget(keyLabel, row, 0, Qt::AlignLeft | Qt::AlignTop);
     grid->addWidget(valueText, row, 1, Qt::AlignTop);
     ++row;
@@ -1110,15 +1291,24 @@ void PropertiesDialog::applyChanges(bool closeWhenDone)
 
     // Checked before anything is changed, so a bad name leaves read-only as
     // it was too
-    const QString typedName = m_name->text();
-    if (typedName.isEmpty()) {
+    QString newName = m_name->text();
+    // Apply a changed Hidden attribute exactly once, including when the
+    // user already edited the leading dot by hand. Validate the final name.
+    const bool wantHidden = m_hidden->isChecked();
+    if (wantHidden != m_item.isHidden() && !newName.isEmpty()) {
+        if (wantHidden && !newName.startsWith(QLatin1Char('.')))
+            newName.prepend(QLatin1Char('.'));
+        else if (!wantHidden && newName.startsWith(QLatin1Char('.')))
+            newName.remove(0, 1);
+    }
+    if (newName.isEmpty()) {
         MessageBoxes::showError(this, renameTitle,
                                 tr("You must type a file name."));
         return;
     }
-    const bool isDotName = typedName == QLatin1String(".")
-        || typedName == QLatin1String("..");
-    if (typedName.contains(QLatin1Char('/')) || isDotName) {
+    const bool isDotName = newName == QLatin1String(".")
+        || newName == QLatin1String("..");
+    if (newName.contains(QLatin1Char('/')) || isDotName) {
         MessageBoxes::showError(this, renameTitle,
                                 tr("A file name cannot contain a / or be "
                                    "just dots."));
@@ -1152,13 +1342,6 @@ void PropertiesDialog::applyChanges(bool closeWhenDone)
         }
         m_item.refresh();
     }
-
-    // Hidden is part of the name on Linux, so only touched when the box was
-    // actually changed, leaving a dot typed into the name alone
-    QString newName = typedName;
-    const bool wantHidden = m_hidden->isChecked();
-    if (wantHidden != m_item.isHidden())
-        newName = hiddenName(newName, wantHidden);
 
     if (newName == m_item.name()) {
         finishApplying(closeWhenDone);

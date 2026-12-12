@@ -11,7 +11,6 @@
 #include <KIO/Global>
 
 #include <QApplication>
-#include <QDebug>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QItemSelectionModel>
@@ -934,8 +933,6 @@ void ComputerView::endBand()
 bool ComputerView::eventFilter(QObject *watched, QEvent *event)
 {
     const QEvent::Type type = event->type();
-    if (type == QEvent::MouseButtonPress || type == QEvent::MouseButtonRelease)
-        qWarning("BANDDBG cv type=%d watched=%s banding=%d", int(type), watched->metaObject()->className(), int(m_banding));
     if (type != QEvent::MouseButtonPress && type != QEvent::MouseMove
         && type != QEvent::MouseButtonRelease)
         return QWidget::eventFilter(watched, event);

@@ -1,5 +1,7 @@
 #include "NavigationPane.h"
 #include "Branding.h"
+#include "FileOps.h"
+#include "FolderIcons.h"
 #include "FrequentFolders.h"
 #include "Settings.h"
 #include "DriveLabel.h"
@@ -20,10 +22,10 @@
 #include <QEnterEvent>
 #include <QFileDialog>
 #include <QFileInfo>
-#include <QFont>
 #include <QFutureWatcher>
 #include <QHash>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QListWidget>
 #include <QMenu>
 #include <QMimeData>
@@ -111,9 +113,13 @@ constexpr int kPinnedRole = Qt::UserRole + 4;
 // Which library a Libraries row belongs to, primary or included alike
 constexpr int kLibraryRole = Qt::UserRole + 5;
 
-// The XDG folder a library id stands for, for the properties dialog
+// The folder a library saves into: the one the user promoted over the
+// XDG default where there is one, and the XDG folder otherwise
 QString libraryPrimaryDir(const QString &libraryId)
 {
+    const QString promoted = Settings::libraryDefaultFolder(libraryId);
+    if (!promoted.isEmpty())
+        return QDir::cleanPath(promoted);
     const struct {
         const char *id;
         QStandardPaths::StandardLocation location;
@@ -357,7 +363,15 @@ NavigationPane::NavigationPane(QWidget *parent)
     , m_places(new KFilePlacesModel(this))
     , m_tree(new NavigationTree(this))
     , m_watch(new KDirWatch(this))
+    , m_expandSaveTimer(new QTimer(this))
 {
+    // The branches left open last time, reopened by the first rebuild
+    m_expanded = QSet<QUrl>(Settings::expandedNavFolders().cbegin(),
+                            Settings::expandedNavFolders().cend());
+    m_expandSaveTimer->setSingleShot(true);
+    m_expandSaveTimer->setInterval(400);
+    connect(m_expandSaveTimer, &QTimer::timeout, this, &NavigationPane::saveExpanded);
+
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(0);
@@ -379,9 +393,12 @@ NavigationPane::NavigationPane(QWidget *parent)
     m_tree->setMouseTracking(true);
     m_tree->viewport()->setAttribute(Qt::WA_Hover, true);
 
+    m_tree->setAutoScroll(true);   // edge scrolling during drags, stated
+
     // Without the proxy the focus keys land on this container, which cannot
     // take the keyboard, and appear to skip the pane entirely
     setFocusProxy(m_tree);
+    m_tree->installEventFilter(this);
 
     // On the viewport, or the tree offers the drop to its own item model
     m_tree->setAcceptDrops(true);
@@ -432,13 +449,16 @@ NavigationPane::NavigationPane(QWidget *parent)
         const QUrl url = urlForItem(item);
         if (url.isValid())
             m_expanded.insert(url);
+        scheduleExpandedSave();
         populateChildren(item);
         syncHighlight();
     });
     connect(m_tree, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem *item) {
+        m_revealTarget.clear();
         const QUrl url = urlForItem(item);
         if (url.isValid())
             m_expanded.remove(url);
+        scheduleExpandedSave();
         syncHighlight();
     });
 
@@ -477,9 +497,33 @@ NavigationPane::NavigationPane(QWidget *parent)
     rebuild();
 }
 
+NavigationPane::~NavigationPane()
+{
+    // The debounced write may not have landed yet
+    saveExpanded();
+}
+
 KFilePlacesModel *NavigationPane::placesModel() const
 {
     return m_places;
+}
+
+QUrl NavigationPane::selectedUrl() const
+{
+    return urlForItem(m_tree->currentItem());
+}
+
+void NavigationPane::scheduleExpandedSave()
+{
+    if (m_expandSaveTimer)
+        m_expandSaveTimer->start();
+}
+
+void NavigationPane::saveExpanded()
+{
+    if (m_expandSaveTimer)
+        m_expandSaveTimer->stop();
+    Settings::setExpandedNavFolders(QList<QUrl>(m_expanded.cbegin(), m_expanded.cend()));
 }
 
 void NavigationPane::refresh()
@@ -540,15 +584,11 @@ QTreeWidgetItem *NavigationPane::itemForUrl(const QUrl &url) const
     return nullptr;
 }
 
-QTreeWidgetItem *NavigationPane::addGroup(const QString &title, const QUrl &url)
+QTreeWidgetItem *NavigationPane::addGroup(const QString &title, const QIcon &icon, const QUrl &url)
 {
     auto *item = new QTreeWidgetItem(m_tree);
     item->setText(0, title);
-    // Win7's headings are bold text with nothing beside them; the icons
-    // they had here were the places panel's, not Explorer's
-    QFont font = item->font(0);
-    font.setBold(true);
-    item->setFont(0, font);
+    item->setIcon(0, icon);
     item->setData(0, kPlaceRowRole, -1);
     if (url.isValid()) {
         item->setData(0, Qt::UserRole, url);
@@ -590,12 +630,39 @@ void NavigationPane::addFrequentEntry(QTreeWidgetItem *group, const QUrl &url)
 {
     auto *item = new QTreeWidgetItem(group);
     item->setText(0, Branding::displayName(url, url.fileName()));
-    item->setIcon(0, QIcon::fromTheme(KIO::iconNameForUrl(url), Aero::themeIcon({"folder"})));
+    item->setIcon(0, FolderIcons::folder(url, KIO::iconNameForUrl(url)));
     item->setToolTip(0, url.toLocalFile());
     item->setData(0, Qt::UserRole, url);
     item->setData(0, kPlaceRowRole, -1);
     item->setData(0, kFrequentRole, true);
     addPlaceholderIfExpandable(item, url);
+}
+
+bool NavigationPane::canPinFolder(const QUrl &url)
+{
+    // The places model reserves these for the user folder and Libraries.
+    return url.isLocalFile() && QDir::cleanPath(url.toLocalFile()) != QDir::homePath()
+        && !isLibraryPlace(url);
+}
+
+QTreeWidgetItem *NavigationPane::pinnedItem(const QUrl &url) const
+{
+    if (!m_favorites)
+        return nullptr;
+    for (int i = 0; i < m_favorites->childCount(); ++i) {
+        auto *item = m_favorites->child(i);
+        if (item->data(0, kPinnedRole).toBool()
+            && urlForItem(item).matches(url, QUrl::StripTrailingSlash))
+            return item;
+    }
+    return nullptr;
+}
+
+bool NavigationPane::isPinned(const QUrl &url) const { return pinnedItem(url); }
+
+void NavigationPane::unpinFolder(const QUrl &url)
+{
+    togglePin(pinnedItem(url));
 }
 
 void NavigationPane::pinFolder(const QUrl &url)
@@ -643,6 +710,19 @@ bool NavigationPane::hasPin(QTreeWidgetItem *item) const
 QRect NavigationPane::pinRect(QTreeWidgetItem *item) const
 {
     return pinRectFor(m_tree->visualItemRect(item));
+}
+
+QList<QUrl> NavigationPane::quickAccessFolders() const
+{
+    QList<QUrl> folders;
+    if (m_favorites) {
+        for (int i = 0; i < m_favorites->childCount(); ++i) {
+            const QUrl url = urlForItem(m_favorites->child(i));
+            if (url.isLocalFile() && !folders.contains(url))
+                folders.append(url);
+        }
+    }
+    return folders;
 }
 
 void NavigationPane::addFolderEntry(QTreeWidgetItem *group, const QUrl &url,
@@ -706,7 +786,7 @@ void NavigationPane::applyChildren(const QUrl &url, const QList<QUrl> &children)
 
     delete item->takeChild(0);
 
-    const QIcon folderIcon = Aero::themeIcon({"folder"});
+    const QIcon folderIcon = FolderIcons::folder();
     for (const QUrl &childUrl : children) {
         auto *child = new QTreeWidgetItem(item);
         child->setText(0, Branding::displayName(childUrl, childUrl.fileName()));
@@ -726,11 +806,15 @@ void NavigationPane::applyChildren(const QUrl &url, const QList<QUrl> &children)
     }
 
     // The new rows may include the next step towards the current folder
-    syncHighlight();
+    if (m_revealTarget.isValid())
+        continueReveal();
+    else
+        syncHighlight();
 }
 
 void NavigationPane::rebuild()
 {
+    const auto oldFolders = quickAccessFolders();
     const QStringList signature = placesSignature();
     if (signature == m_placesSignature && m_tree->topLevelItemCount() > 0)
         return;
@@ -745,12 +829,20 @@ void NavigationPane::rebuild()
     m_tree->clear();
     m_hotPin = QPersistentModelIndex();
 
-    QTreeWidgetItem *favorites = addGroup(tr("Favorites"));
+    QTreeWidgetItem *favorites = addGroup(tr("Favorites"),
+        Aero::themeIcon({"favorites", "bookmarks", "starred"}));
     m_favorites = favorites;
-    QTreeWidgetItem *libraries = addGroup(tr("Libraries"));
-    QTreeWidgetItem *computer = addGroup(tr("Computer"), Locations::computer());
-    QTreeWidgetItem *network =
-        addGroup(tr("Network"), QUrl(QStringLiteral("remote:/")));
+    addFolderEntry(favorites, Locations::home(), tr("Home"),
+                   Aero::themeIcon({"go-home", "user-home"}));
+    addFolderEntry(favorites, Locations::gallery(), tr("Gallery"),
+                   Aero::themeIcon({"folder-pictures", "image-x-generic"}));
+    QTreeWidgetItem *libraries = addGroup(tr("Libraries"),
+        Aero::themeIcon({"folder-library", "folder-documents", "inode-directory"}));
+    QTreeWidgetItem *computer = addGroup(tr("Computer"),
+        Aero::themeIcon({"computer", "computer-laptop"}), Locations::computer());
+    QTreeWidgetItem *network = addGroup(tr("Network"),
+        Aero::themeIcon({"folder-network", "network-workgroup", "network-server"}),
+        QUrl(QStringLiteral("remote:/")));
 
     // Win7's four libraries, always listed and in this order, whether or not
     // the places model has a bookmark for them
@@ -856,7 +948,10 @@ void NavigationPane::rebuild()
         addEntry(computer, index);
 
     for (const Library &library : libraryFolders) {
-        const QString dir = QDir::cleanPath(QStandardPaths::writableLocation(library.location));
+        // The default save location, promoted over the XDG folder where
+        // the user asked for one; the XDG folder then rides along in the
+        // included list like any other folder of the library
+        const QString dir = QDir::cleanPath(libraryPrimaryDir(QLatin1String(library.id)));
         if (dir.isEmpty() || dir == QDir::homePath() || hiddenLibraries.contains(dir))
             continue;
         const auto place = libraryPlaces.constFind(dir);
@@ -871,15 +966,15 @@ void NavigationPane::rebuild()
         }
 
         // The folders included in this library ride right under it, with
-        // the library's own icon, so the group reads as one library
+        // the library's own icon, so the group reads as one library. No
+        // library role on these rows: they are folders in their own right,
+        // and their Properties are the folder's, not the library's.
         for (const QString &included : Settings::libraryFolders(QLatin1String(library.id))) {
             const QString clean = QDir::cleanPath(included);
             if (clean == dir || !QFileInfo(clean).isDir())
                 continue;
             addFolderEntry(libraries, QUrl::fromLocalFile(clean),
                            QFileInfo(clean).fileName(), library.icon);
-            libraries->child(libraries->childCount() - 1)
-                ->setData(0, kLibraryRole, QLatin1String(library.id));
         }
     }
 
@@ -922,24 +1017,61 @@ void NavigationPane::rebuild()
     for (int i = m_tree->topLevelItemCount() - 1; i >= 0; --i)
         m_tree->insertTopLevelItem(i, makeSpacer());
 
+    if (oldFolders != quickAccessFolders())
+        Q_EMIT quickAccessChanged();
+
     setCurrentUrl(m_currentUrl);
 }
 
 void NavigationPane::setCurrentUrl(const QUrl &url)
 {
+    if (m_currentUrl != url)
+        m_revealTarget.clear();
     m_currentUrl = url;
-    syncHighlight();
+    if (m_revealTarget.isValid())
+        continueReveal();
+    else
+        syncHighlight();
 }
 
-QTreeWidgetItem *NavigationPane::highlightTarget() const
+void NavigationPane::revealFolder(const QUrl &folder)
 {
-    if (!m_currentUrl.isValid())
+    m_revealTarget = folder;
+    m_tree->setFocus(Qt::ShortcutFocusReason);
+    continueReveal();
+}
+
+void NavigationPane::continueReveal()
+{
+    // Walk just the requested branch. Each unloaded level resumes here
+    // when its existing asynchronous directory scan finishes.
+    auto *item = highlightTarget(m_revealTarget, false);
+    if (!item) {
+        m_revealTarget.clear();
+        return;
+    }
+    for (auto *parent = item->parent(); parent; parent = parent->parent())
+        parent->setExpanded(true);
+    m_tree->setCurrentItem(item);
+    m_tree->scrollToItem(item);
+    if (!urlForItem(item).matches(m_revealTarget, QUrl::StripTrailingSlash)
+        && hasOnlyPlaceholder(item)) {
+        item->setExpanded(true);
+        populateChildren(item);
+        return;
+    }
+    m_revealTarget.clear();
+}
+
+QTreeWidgetItem *NavigationPane::highlightTarget(const QUrl &folder, bool visibleOnly) const
+{
+    if (!folder.isValid())
         return nullptr;
 
-    const bool local = m_currentUrl.isLocalFile();
+    const bool local = folder.isLocalFile();
     QString target;
     if (local)
-        target = QDir::cleanPath(m_currentUrl.toLocalFile());
+        target = QDir::cleanPath(folder.toLocalFile());
 
     // Every row rather than the places model's closest entry, the tree also
     // carrying headings that are destinations and subfolders found on disk
@@ -947,11 +1079,11 @@ QTreeWidgetItem *NavigationPane::highlightTarget() const
     int bestLength = -1;
     for (QTreeWidgetItemIterator it(m_tree); *it; ++it) {
         const QUrl url = urlForItem(*it);
-        if (!url.isValid() || !isItemVisible(*it))
+        if (!url.isValid() || (visibleOnly && !isItemVisible(*it)))
             continue;
 
         // The folder itself beats any ancestor, wherever it turns up
-        if (url.matches(m_currentUrl, QUrl::StripTrailingSlash))
+        if (url.matches(folder, QUrl::StripTrailingSlash))
             return *it;
 
         if (!local || !url.isLocalFile())
@@ -977,7 +1109,9 @@ void NavigationPane::syncHighlight()
 {
     // Nothing is expanded from here, the pane marking where the folder lies
     // rather than opening itself up to it
-    QTreeWidgetItem *item = highlightTarget();
+    if (m_tree->hasFocus() && m_tree->currentItem())
+        return; // a background scan must not undo keyboard selection
+    QTreeWidgetItem *item = highlightTarget(m_currentUrl);
     if (m_tree->currentItem() == item)
         return;
 
@@ -1017,21 +1151,24 @@ void NavigationPane::showLibraryProperties(const QString &libraryId,
     auto *row = new QHBoxLayout;
     auto *add = new QPushButton(tr("Include..."));
     auto *remove = new QPushButton(tr("Remove"));
+    auto *promote = new QPushButton(tr("Set as default"));
     auto *close = new QPushButton(tr("Close"));
-    for (QPushButton *button : {add, remove, close}) {
+    for (QPushButton *button : {add, remove, promote, close}) {
         Aero::setPointSize(button, 9);
         button->setFixedSize(75, 23);
     }
     row->addWidget(add);
     row->addWidget(remove);
+    row->addWidget(promote);
     row->addStretch(1);
     row->addWidget(close);
     root->addLayout(row);
 
-    const auto refreshRemove = [list, remove] {
+    const auto refreshRemove = [list, remove, promote] {
         QListWidgetItem *current = list->currentItem();
-        remove->setEnabled(current != nullptr
-                           && list->row(current) > 0);
+        const bool includedRow = current != nullptr && list->row(current) > 0;
+        remove->setEnabled(includedRow);
+        promote->setEnabled(includedRow);
     };
     connect(list, &QListWidget::itemSelectionChanged, &dialog, refreshRemove);
     refreshRemove();
@@ -1069,8 +1206,66 @@ void NavigationPane::showLibraryProperties(const QString &libraryId,
         rebuild();
     });
 
+    // The chosen folder becomes the default save location; the folder it
+    // replaces joins the included list, from where it can be promoted
+    // back or removed like any other included folder.
+    connect(promote, &QPushButton::clicked, &dialog,
+            [&dialog, list, libraryId, refreshRemove, this] {
+        QListWidgetItem *current = list->currentItem();
+        if (!current || list->row(current) == 0)
+            return;
+        const QString chosen = current->data(Qt::UserRole).toString();
+        const QString replaced = list->item(0)->data(Qt::UserRole).toString();
+        QStringList included = Settings::libraryFolders(libraryId);
+        included.removeAll(chosen);
+        if (!replaced.isEmpty() && replaced != chosen)
+            included.prepend(replaced);
+        Settings::setLibraryFolders(libraryId, included);
+        Settings::setLibraryDefaultFolder(libraryId, chosen);
+
+        list->clear();
+        auto *primary = new QListWidgetItem(
+            tr("%1 (default save location)").arg(chosen), list);
+        primary->setFlags(Qt::ItemIsEnabled);
+        primary->setData(Qt::UserRole, chosen);
+        for (const QString &path : included) {
+            auto *item = new QListWidgetItem(path, list);
+            item->setData(Qt::UserRole, path);
+        }
+        if (list->count() > 1)
+            list->setCurrentRow(1);
+        refreshRemove();
+        m_placesSignature.clear();
+        rebuild();
+    });
+
     connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
     dialog.exec();
+}
+
+void NavigationPane::showItemProperties(QTreeWidgetItem *item)
+{
+    if (!item)
+        return;
+    // Only the library's own row, which carries the role, opens the
+    // library dialog; a folder included in it opens as the folder it is.
+    const QString libraryId = item->data(0, kLibraryRole).toString();
+    if (!libraryId.isEmpty()) {
+        showLibraryProperties(libraryId, libraryPrimaryDir(libraryId));
+        return;
+    }
+    const QUrl url = urlForItem(item);
+    if (!url.isValid())
+        return;
+    if (Locations::isComputer(url)) {
+        Q_EMIT systemPropertiesRequested();
+        return;
+    }
+    // Drives, folders and remote places all have properties worth
+    // showing; the recycle bin and the headings have none.
+    if (url.scheme() == QLatin1String("trash"))
+        return;
+    FileOps::showProperties({KFileItem(url)}, window());
 }
 
 void NavigationPane::showContextMenu(const QPoint &pos)
@@ -1213,11 +1408,60 @@ void NavigationPane::showContextMenu(const QPoint &pos)
         }
     });
 
+    if (url.isLocalFile() && libraryId.isEmpty()) {
+        menu.addSeparator();
+        menu.addAction(tr("Properties"), this, [this, url] {
+            FileOps::showProperties({KFileItem(url)}, window());
+        });
+    }
     menu.exec(m_tree->viewport()->mapToGlobal(pos));
+}
+
+bool NavigationPane::handleTreeKey(QKeyEvent *key)
+{
+    auto *item = m_tree->currentItem();
+    if (!item || item->flags() == Qt::NoItemFlags)
+        return false;
+    const auto mods = key->modifiers() & ~Qt::KeypadModifier;
+    const int code = key->key();
+    const auto url = urlForItem(item);
+    m_revealTarget.clear();
+    if ((code == Qt::Key_F10 && mods == Qt::ShiftModifier)
+        || (code == Qt::Key_Menu && !mods)) {
+        m_tree->scrollToItem(item);
+        showContextMenu(m_tree->visualItemRect(item).center());
+        return true;
+    }
+    if (code == Qt::Key_Return || code == Qt::Key_Enter) {
+        if (key->isAutoRepeat())
+            return true;
+        if (mods.testFlag(Qt::AltModifier))
+            showItemProperties(item);
+        else if (mods == Qt::ControlModifier && url.isValid())
+            Q_EMIT newTabRequested(url, true);
+        else if (mods == Qt::ShiftModifier && url.isValid())
+            Q_EMIT newWindowRequested(url);
+        else if (!mods && url.isValid())
+            Q_EMIT urlActivated(url);
+        else if (!mods)
+            item->setExpanded(!item->isExpanded());
+        else
+            return false;
+        return true;
+    }
+    if (!mods && (code == Qt::Key_Plus || code == Qt::Key_Minus)) {
+        item->setExpanded(code == Qt::Key_Plus);
+        return true;
+    }
+    return false;
 }
 
 bool NavigationPane::eventFilter(QObject *watched, QEvent *event)
 {
+    if (watched == m_tree && event->type() == QEvent::KeyPress)
+        return handleTreeKey(static_cast<QKeyEvent *>(event));
+    if (watched == m_tree->viewport() && event->type() == QEvent::MouseButtonPress)
+        m_revealTarget.clear();
     if (watched != m_tree->viewport())
         return QWidget::eventFilter(watched, event);
 
@@ -1225,7 +1469,7 @@ bool NavigationPane::eventFilter(QObject *watched, QEvent *event)
         QTreeWidgetItem *item = m_tree->itemAt(pos);
         const QUrl url = urlForItem(item);
         // Computer is not a directory and nothing can be copied into it
-        if (Locations::isComputer(url))
+        if (Locations::isComputer(url) || Locations::isCollection(url))
             return QUrl();
         return url;
     };
@@ -1253,8 +1497,20 @@ bool NavigationPane::eventFilter(QObject *watched, QEvent *event)
         auto *mouse = static_cast<QMouseEvent *>(event);
         const QPoint pos = mouse->position().toPoint();
         QTreeWidgetItem *item = m_tree->itemAt(pos);
+        if (mouse->button() == Qt::LeftButton) {
+            m_skipRowClick = false;
+            // Alt is a flag, not an exact match, and an Alt press on empty
+            // ground or a heading is consumed too: no expand toggle, no
+            // activation on the release.
+            if (mouse->modifiers().testFlag(Qt::AltModifier)) {
+                m_skipRowClick = true;
+                if (item && event->type() == QEvent::MouseButtonDblClick)
+                    showItemProperties(item);
+                return true;
+            }
+        }
         if (mouse->button() == Qt::LeftButton && hasPin(item) && pinRect(item).contains(pos)) {
-            m_pinPressed = true;
+            m_skipRowClick = true;
             togglePin(item);
             return true;
         }
@@ -1266,8 +1522,8 @@ bool NavigationPane::eventFilter(QObject *watched, QEvent *event)
         return true;
     }
     case QEvent::MouseButtonRelease:
-        if (m_pinPressed) {
-            m_pinPressed = false;
+        if (m_skipRowClick && static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton) {
+            m_skipRowClick = false;
             return true;
         }
         break;

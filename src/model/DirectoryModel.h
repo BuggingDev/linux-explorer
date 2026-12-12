@@ -72,12 +72,8 @@ public:
     // Asks the rows for their text again after a naming setting changes
     void refreshDisplayNames();
 
-    // Filters what is already listed, searching subfolders being a navigation
-    void setNameFilter(const QString &pattern);
-
-    // The SearchQuery filters (ext:, kind:, size:, date:) applied over a
-    // listing; an empty function clears them
-    void setItemFilter(std::function<bool(const KFileItem &)> filter);
+    // Apply the name and attribute tests together, including when clearing them.
+    void setFilter(const QString &name, std::function<bool(const KFileItem &)> filter = {});
 
     // An invalid index yields a null item
     KFileItem itemForIndex(const QModelIndex &proxyIndex) const;
@@ -100,7 +96,7 @@ Q_SIGNALS:
 
     // The window selects a newly created folder from here, since creating one
     // returns before the lister has seen it
-    void itemsAdded(const QList<QUrl> &urls);
+    void itemsAdded();
 
     // A rename arrives as an item refreshed under its new name rather than
     // one added, and the window waits on it to select what was renamed
@@ -110,9 +106,12 @@ private:
     // Asks git which files under the current folder are changed, so the
     // proxy can badge them; silent where there is no repository
     void refreshGitStatus();
+    void cancelGitStatus();
+    void startGitStatus(const QString &folder, const QString &root, bool expand = false);
 
     KDirModel *m_dirModel = nullptr;
     VirtualColumnsProxy *m_virtual = nullptr;
     Win7ColumnProxy *m_proxy = nullptr;
     QProcess *m_gitProcess = nullptr;
+    quint64 m_gitGeneration = 0;
 };

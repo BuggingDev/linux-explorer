@@ -1,4 +1,25 @@
-# Visual audit: where this does not look like Windows 7
+# Windows 7 visual audit
+
+## Current Explorer layout
+
+The screenshots and findings below describe an earlier build. The command bar
+now offers Organize, Share with, New and New folder. Cut, Copy, Paste, Rename
+and Delete remain in Organize and the context menus. The right side holds
+Sort by, the view selector, Preview pane and Help. Details pane is available
+under Organize → Layout. Computer also has a direct Open Control Panel command.
+
+Back and Forward share the navigation row with the history dropdown. The
+parent breadcrumb, Alt+Up and Go → Up one level take the place of the Up disc.
+The four navigation groups use their themed icons and regular labels as in
+the Win7Nux Computer screenshot. The tab strip, transitions and pin behaviour
+are unchanged.
+
+Explorer uses the configured XDG paths for special folders and prefers
+`inode-directory` for plain folders. The initial icon may be replaced by a
+custom icon or the folder-with-papers artwork once the background check
+completes. Properties now prints a sub-kilobyte size just once.
+
+## Original findings
 
 A look at the current build with fresh eyes, screenshot by screenshot.
 The captures in `screenshots/audit/` were rendered from this tree

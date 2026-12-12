@@ -1,4 +1,5 @@
 #include "FileProgressDialog.h"
+#include "DetailsPane.h"
 #include "Win7Format.h"
 #include "aero/buttons.h"
 #include "aero/palette.h"
@@ -197,10 +198,19 @@ FileProgressDialog::FileProgressDialog(KJob *job, const QString &source,
     });
 
     // A result means finished either way, errors being the delegate's to report
-    connect(job, &KJob::result, this, [this](KJob *) {
+    connect(job, &KJob::result, this, [this](KJob *finished) {
         m_job = nullptr;
-        if (m_closing)
-            return;   // the close is already in flight and did the killing
+        if (m_backgrounded) {
+            // Report through the window's details pane, then close for real
+            if (auto *pane = backgroundPane()) {
+                pane->showMessage(finished->error()
+                    ? tr("Operation failed: %1").arg(finished->errorString())
+                    : tr("%1 finished.").arg(m_action.isEmpty()
+                        ? tr("Operation") : m_action));
+            }
+            close();
+            return;
+        }
         if (isVisible())
             close();
         else
@@ -221,12 +231,25 @@ FileProgressDialog::FileProgressDialog(KJob *job, const QString &source,
 
 void FileProgressDialog::closeEvent(QCloseEvent *event)
 {
-    m_closing = true;
-    if (KJob *job = m_job) {
-        m_job = nullptr;
-        job->kill(KJob::EmitResult);
+    if (m_job) {
+        // Not cancelled: hidden away, the job carrying on behind the
+        // window and reporting through its details pane when it lands.
+        // Cancel remains the button that stops it.
+        m_backgrounded = true;
+        hide();
+        event->ignore();
+        if (auto *pane = backgroundPane())
+            pane->showMessage(tr("%1 — running in the background.")
+                                  .arg(m_heading->text()));
+        return;
     }
     Aero::TaskDialog::closeEvent(event);
+}
+
+DetailsPane *FileProgressDialog::backgroundPane() const
+{
+    QWidget *owner = parentWidget();
+    return owner ? owner->window()->findChild<DetailsPane *>() : nullptr;
 }
 
 QWidget *FileProgressDialog::buildDetails()

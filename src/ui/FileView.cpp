@@ -1,4 +1,5 @@
 #include "FileView.h"
+#include "FileDrag.h"
 
 #include <QScrollBar>
 #include "DirectoryModel.h"
@@ -28,19 +29,20 @@
 #include <QTimerEvent>
 #include <QHeaderView>
 #include <QItemSelectionModel>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListView>
 #include <QMenu>
 #include <QMimeData>
 #include <QPainter>
-#include <QDebug>
 #include <QRubberBand>
 #include <QStackedWidget>
 #include <QStyledItemDelegate>
 #include <QTreeView>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <functional>
 
 namespace {
@@ -299,6 +301,14 @@ public:
     {
         if (m_layout == Standard) {
             QStyleOptionViewItem shifted = option;
+            // DetailsTree already painted the selection across the row.
+            // Repeating the translucent fill per cell darkens the columns
+            // and leaves a visible seam where the last column ends.
+            if ((option.state & QStyle::State_Selected)
+                && qobject_cast<const QTreeView *>(option.widget)) {
+                shifted.state &= ~(QStyle::State_Selected | QStyle::State_MouseOver);
+                shifted.palette.setBrush(QPalette::Text, option.palette.highlightedText());
+            }
             // The icon modes need no shift, the box sitting over empty space
             const int reserved = paintCheckBox(painter, option, index);
             shifted.rect.setLeft(shifted.rect.left() + reserved);
@@ -309,6 +319,9 @@ public:
         QStyleOptionViewItem opt = option;
         initStyleOption(&opt, index);
 
+        // initStyleOption has already fetched both roles from the proxy.
+        const QIcon icon = opt.icon;
+        const QString name = opt.text;
         // The style still draws the row, so only the content is ours, hence
         // stripping the icon and text out first
         opt.text.clear();
@@ -324,7 +337,6 @@ public:
         const int iconSize = (m_layout == Tile) ? 48 : 32;
         const QRect body = option.rect.adjusted(4 + reserved, 3, -6, -3);
 
-        const QIcon icon = qvariant_cast<QIcon>(index.data(Qt::DecorationRole));
         const QRect iconRect(body.left(),
                              body.top() + (body.height() - iconSize) / 2,
                              iconSize, iconSize);
@@ -332,7 +344,7 @@ public:
         icon.paint(painter, iconRect, Qt::AlignCenter, iconMode);
 
         const QRect textArea = body.adjusted(iconSize + 8, 0, 0, 0);
-        const ItemText text = itemText(index, selected, opt.palette);
+        const ItemText text = itemText(index, name, selected, opt.palette);
 
         painter->save();
         painter->setFont(opt.font);
@@ -365,8 +377,33 @@ public:
         // Windows preselects the base name, leaving the extension alone
         const int dot = name.lastIndexOf(QLatin1Char('.'));
         const bool hasExtension = dot > 0 && !item.isNull() && !item.isDir();
+        line->setProperty("renameFile", !item.isNull() && !item.isDir());
         const int baseNameLength = hasExtension ? dot : name.length();
         line->setSelection(0, baseNameLength);
+    }
+
+    bool eventFilter(QObject *object, QEvent *event) override
+    {
+        auto *line = qobject_cast<QLineEdit *>(object);
+        if (line && (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)) {
+            auto *key = static_cast<QKeyEvent *>(event);
+            if (key->key() == Qt::Key_F2 && !key->modifiers()) {
+                event->accept();
+                if (event->type() == QEvent::ShortcutOverride)
+                    return true;
+                const int dot = line->text().lastIndexOf(QLatin1Char('.'));
+                if (!line->property("renameFile").toBool() || dot <= 0 || dot + 1 == line->text().size())
+                    line->selectAll();
+                else if (line->selectionStart() == 0 && line->selectionLength() == dot)
+                    line->setSelection(dot + 1, line->text().size() - dot - 1);
+                else if (line->selectionStart() == dot + 1)
+                    line->selectAll();
+                else
+                    line->setSelection(0, dot);
+                return true;
+            }
+        }
+        return QStyledItemDelegate::eventFilter(object, event);
     }
 
     void setModelData(QWidget *editor, QAbstractItemModel *,
@@ -385,15 +422,15 @@ private:
         return m_model->itemForIndex(mapToFlat(index, m_model->model()));
     }
 
-    ItemText itemText(const QModelIndex &index, bool selected,
+    ItemText itemText(const QModelIndex &index, const QString &name, bool selected,
                       const QPalette &palette) const
     {
         const KFileItem item = itemFor(index);
 
         ItemText text;
-        text.name = index.data(Qt::DisplayRole).toString();
+        text.name = name;
         if (!item.isNull())
-            text.type = item.mimeComment();
+            text.type = item.isDir() ? tr("File folder") : item.mimeComment();
         if (!item.isNull() && !item.isDir())
             text.size = Win7Format::byteSize(item.size());
 
@@ -421,9 +458,9 @@ private:
 // the base class accepts drops only over rows advertising themselves as targets
 // and leaves the empty space rejecting everything
 template <typename Base>
-class DropTarget : public Base {
+class DropTarget : public FileDrag::Source<Base> {
 public:
-    using Base::Base;
+    using FileDrag::Source<Base>::Source;
 
     std::function<void(QDropEvent *)> onDrop;
 
@@ -431,6 +468,33 @@ public:
     std::function<void(const QModelIndex &)> onHoverOpen;
 
 protected:
+    void startDrag(Qt::DropActions actions) override
+    {
+        Q_UNUSED(actions)   // the full set is offered below instead
+        // Ask the model for its normal KIO payload, once per selected file.
+        // Avoid Qt's snapshot of the bounding box of all selected cells.
+        QModelIndexList rows;
+        for (const auto &range : this->selectionModel()->selection()) {
+            if (!range.isValid() || range.left() != 0)
+                continue;
+            for (int row = range.top(); row <= range.bottom(); ++row) {
+                const auto index = this->model()->index(row, 0, range.parent());
+                if (index.flags().testFlag(Qt::ItemIsDragEnabled))
+                    rows.append(index);
+            }
+        }
+        if (!rows.isEmpty()) {
+            if (auto *data = this->model()->mimeData(rows))
+                // All three actions offered explicitly: Qt picks among
+                // them from the modifiers held during the drag, Ctrl for
+                // copy, Shift for move and Alt for a link, over the
+                // view's own default.
+                this->dragItems(data, rows.size(),
+                                Qt::CopyAction | Qt::MoveAction | Qt::LinkAction,
+                                this->defaultDropAction());
+        }
+    }
+
     void dragEnterEvent(QDragEnterEvent *event) override
     {
         Base::dragEnterEvent(event);
@@ -447,7 +511,11 @@ protected:
             event->acceptProposedAction();
 
         // Restarted on every row change, so only resting on one opens it
-        const QModelIndex under = Base::indexAt(event->position().toPoint());
+        const QModelIndex under = this->indexAt(event->position().toPoint());
+        if (event->source() == this && this->selectionModel()->isSelected(under.siblingAtColumn(0))) {
+            cancelHover();
+            return;
+        }
         if (under == m_hoverIndex)
             return;
         m_hoverIndex = under;
@@ -506,6 +574,38 @@ class DetailsTree : public DropTarget<QTreeView> {
 public:
     using DropTarget<QTreeView>::DropTarget;
 
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        // Fit all columns to their contents: Ctrl+numpad-Plus, or Ctrl+*
+        // where there is no keypad. The main keyboard's Ctrl+Plus zooms
+        // instead, as it does everywhere else in the window.
+        const auto mods = event->modifiers() & ~Qt::KeypadModifier;
+        const bool numpadPlus = event->key() == Qt::Key_Plus
+            && event->modifiers().testFlag(Qt::KeypadModifier);
+        if ((mods == Qt::ControlModifier || mods == (Qt::ControlModifier | Qt::ShiftModifier))
+            && (numpadPlus || event->key() == Qt::Key_Asterisk)) {
+            for (int column = 0; column < header()->count(); ++column) {
+                if (!isColumnHidden(column))
+                    resizeColumnToContents(column);
+            }
+            event->accept();
+            return;
+        }
+        DropTarget<QTreeView>::keyPressEvent(event);
+    }
+
+    QModelIndex indexAt(const QPoint &point) const override
+    {
+        const auto hit = QTreeView::indexAt(point);
+        if (hit.isValid() || !viewport()->rect().contains(point)
+            || point.x() < header()->length() - header()->offset() || !selectionModel())
+            return hit;
+        // The selection extends beyond the last column. Its painted tail must
+        // drag the same row, while empty space still starts a selection band.
+        const auto row = QTreeView::indexAt(QPoint(0, point.y())).siblingAtColumn(0);
+        return selectionModel()->isSelected(row) ? row : QModelIndex();
+    }
+
 protected:
     void mousePressEvent(QMouseEvent *event) override
     {
@@ -556,7 +656,6 @@ protected:
 
     void mouseReleaseEvent(QMouseEvent *event) override
     {
-        qWarning("BANDDBG details release banding=%d", int(m_banding));
         if (m_banding) {
             endBand();
             return;
@@ -717,6 +816,7 @@ void FileView::buildDetailsView()
     m_details->setDragDropMode(QAbstractItemView::DragDrop);
     m_details->setDefaultDropAction(Qt::MoveAction);
     m_details->setDropIndicatorShown(true);
+    m_details->setAutoScroll(true);   // edge scrolling during drags, stated
     Aero::setPointSize(m_details, 9);
     Aero::configureListTree(m_details);
 
@@ -778,6 +878,7 @@ void FileView::buildIconView()
     m_icons->setDragDropMode(QAbstractItemView::DragDrop);
     m_icons->setDefaultDropAction(Qt::MoveAction);
     m_icons->setDropIndicatorShown(true);
+    m_icons->setAutoScroll(true);   // edge scrolling during drags, stated
     m_icons->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_icons->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_icons->setFrameShape(QFrame::NoFrame);
@@ -1091,7 +1192,7 @@ void FileView::bindActivation(QAbstractItemView *view)
 
     connect(view, &QAbstractItemView::clicked, this,
             [this, activate](const QModelIndex &index) {
-        if (m_singleClick)
+        if (m_singleClick && QApplication::keyboardModifiers() == Qt::NoModifier)
             activate(index);
     });
     connect(view, &QAbstractItemView::doubleClicked, this,
@@ -1199,20 +1300,26 @@ QModelIndexList FileView::selectedIndexes() const
     if (!selection)
         return {};
 
-    const QModelIndexList indexes = selection->selectedIndexes();
-    if (view != m_details || !grouped())
-        return indexes;
-
-    // Headings map to nothing and drop out, so selecting one and pressing
-    // Delete does nothing rather than surprising anybody
+    // Both views share a selection, which may cover all columns or just
+    // the name. Only materialise the name index, once per selected file.
+    const bool mapGroups = view == m_details && grouped();
+    const QItemSelection ranges = selection->selection();
     QModelIndexList mapped;
-    mapped.reserve(indexes.size());
-    for (const QModelIndex &index : indexes) {
-        if (m_grouping->isGroup(index))
+    for (const QItemSelectionRange &range : ranges) {
+        if (!range.isValid() || range.left() != 0)
             continue;
-        const QModelIndex source = m_grouping->mapToSource(index);
-        if (source.isValid())
-            mapped.append(source);
+        const QModelIndex parent = range.parent();
+        if (mapGroups && !parent.isValid())
+            continue; // group headings
+        for (int row = range.top(); row <= range.bottom(); ++row) {
+            const QModelIndex index = view->model()->index(row, 0, parent);
+            const QModelIndex source = mapGroups ? m_grouping->mapToSource(index) : index;
+            if (!source.isValid())
+                continue;
+            const auto flags = source.flags();
+            if ((flags & Qt::ItemIsSelectable) && (flags & Qt::ItemIsEnabled))
+                mapped.append(source);
+        }
     }
     return mapped;
 }
@@ -1222,8 +1329,10 @@ QModelIndex FileView::viewIndexFor(const QUrl &url) const
     const QModelIndex flat = m_model->indexForUrl(url);
     if (!flat.isValid())
         return {};
-    if (currentView() == m_details && grouped())
+    if (currentView() == m_details && grouped()) {
+        m_grouping->ensureCurrent();
         return m_grouping->mapFromSource(flat);
+    }
     return flat;
 }
 
@@ -1266,6 +1375,7 @@ QList<QUrl> FileView::selectUrls(const QList<QUrl> &urls)
 
     QList<QUrl> missing;
     QModelIndexList found;
+    found.reserve(urls.size());
     for (const QUrl &url : urls) {
         const QModelIndex index = viewIndexFor(url);
         if (index.isValid())
@@ -1279,14 +1389,30 @@ QList<QUrl> FileView::selectUrls(const QList<QUrl> &urls)
     if (found.isEmpty())
         return missing;
 
-    // First and on its own, since setting the current index applies the view's
-    // own selection command and would clear anything already selected
-    view->setCurrentIndex(found.first());
-    for (const QModelIndex &index : found) {
-        selection->select(index, QItemSelectionModel::Select
-                                     | QItemSelectionModel::Rows);
+    // Keep focus on the first requested file, even if the view sorts it last.
+    // Adjacent rows under the same heading form one range. A single selection
+    // change also means just one preview and details pane update.
+    const QModelIndex current = found.constFirst();
+    const bool byGroup = grouped();
+    std::sort(found.begin(), found.end(), [byGroup](const QModelIndex &a, const QModelIndex &b) {
+        if (byGroup && a.internalId() != b.internalId())
+            return a.internalId() < b.internalId();
+        return a.row() < b.row();
+    });
+    QItemSelection ranges;
+    const int lastColumn = view->model()->columnCount() - 1;
+    for (int first = 0; first < found.size();) {
+        int last = first;
+        while (last + 1 < found.size()
+               && (!byGroup || found.at(last + 1).internalId() == found.at(first).internalId())
+               && found.at(last + 1).row() <= found.at(last).row() + 1)
+            ++last;
+        ranges.select(found.at(first), found.at(last).siblingAtColumn(lastColumn));
+        first = last + 1;
     }
-    view->scrollTo(found.first(), QAbstractItemView::EnsureVisible);
+    selection->setCurrentIndex(current, QItemSelectionModel::NoUpdate);
+    selection->select(ranges, QItemSelectionModel::ClearAndSelect);
+    view->scrollTo(current, QAbstractItemView::EnsureVisible);
     return missing;
 }
 

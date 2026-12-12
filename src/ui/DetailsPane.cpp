@@ -2,6 +2,7 @@
 #include "Assets.h"
 #include "ComputerInfo.h"
 #include "ComputerModel.h"
+#include "FolderIcons.h"
 #include "Win7Format.h"
 #include "aero/capacitybar.h"
 #include "aero/icons.h"
@@ -186,7 +187,7 @@ void DetailsPane::showFolderSummary(int itemCount, const QString &freeSpace)
 
     // inode-directory first, so the pane's folder is the list's yellow one
     // rather than the theme's blue "folder"
-    showContent(Aero::themeIcon({"inode-directory", "folder"}), count, freeSpace);
+    showContent(FolderIcons::folder(), count, freeSpace);
 }
 
 void DetailsPane::showComputer()
@@ -240,11 +241,11 @@ void DetailsPane::showSelection(const QList<KFileItem> &items)
         const KFileItem &item = items.first();
         // A directory's size on disk is not the size of what it contains, so
         // Win7 shows the type instead
-        QString detail = item.mimeComment();
+        QString detail = item.isDir() ? tr("File folder") : item.mimeComment();
         if (!item.isDir())
-            detail = QStringLiteral("%1  •  %2").arg(item.mimeComment(),
+            detail = QStringLiteral("%1  •  %2").arg(detail,
                                                      Win7Format::byteSize(item.size()));
-        showContent(QIcon::fromTheme(item.iconName()), item.text(), detail);
+        showContent(FolderIcons::forItem(item), item.text(), detail);
         return;
     }
 

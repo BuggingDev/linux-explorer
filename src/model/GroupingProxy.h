@@ -1,11 +1,11 @@
 #pragma once
 
 #include <QAbstractProxyModel>
-#include <QHash>
 #include <QList>
 #include <QString>
 
 class DirectoryModel;
+class QDate;
 class QTimer;
 
 // Win7's group by, turning the flat listing into headings with the files
@@ -25,6 +25,7 @@ public:
     // and type are meaningful, anything else grouping by name
     void setGroupColumn(int sourceColumn);
     int groupColumn() const { return m_groupColumn; }
+    void ensureCurrent();
 
     void setSourceModel(QAbstractItemModel *sourceModel) override;
 
@@ -72,16 +73,15 @@ private:
     // Coalesces bursts of source signals, previews changing a row per file
     void scheduleRebuild();
 
-    void computeGroups(QList<Group> *groups,
-                       QHash<int, RowPosition> *lookup) const;
-    QString groupTitleFor(int sourceRow, int *rank) const;
+    QList<Group> computeGroups() const;
+    QString groupTitleFor(int sourceRow, const QDate &today, int *rank) const;
 
     DirectoryModel *m_model = nullptr;
     QTimer *m_rebuildTimer = nullptr;
     QList<Group> m_groups;
 
     // Source row to where it sits in m_groups
-    QHash<int, RowPosition> m_rowLookup;
+    QList<RowPosition> m_rowLookup;
 
     int m_groupColumn = -1;
 };

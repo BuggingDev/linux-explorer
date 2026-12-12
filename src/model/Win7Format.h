@@ -16,6 +16,8 @@ namespace Win7Format {
 // is written 0.97 MB.
 inline QString byteSize(quint64 bytes)
 {
+    if (bytes == 1)
+        return QCoreApplication::translate("Win7Format", "1 byte");
     // Windows prints the byte count with no thousands separator ("1023 bytes")
     if (bytes < 1024) {
         return QCoreApplication::translate("Win7Format", "%1 bytes")

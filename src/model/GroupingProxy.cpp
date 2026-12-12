@@ -6,6 +6,7 @@
 
 #include <QDateTime>
 #include <QFont>
+#include <QHash>
 #include <QTimer>
 
 namespace {
@@ -48,6 +49,15 @@ void GroupingProxy::scheduleRebuild()
         m_rebuildTimer->start();
 }
 
+void GroupingProxy::ensureCurrent()
+{
+    // Restoring a tab can precede the coalesced listing update.
+    if (m_rebuildTimer->isActive()) {
+        m_rebuildTimer->stop();
+        rebuild();
+    }
+}
+
 void GroupingProxy::setSourceModel(QAbstractItemModel *sourceModel)
 {
     if (QAbstractItemModel *old = QAbstractProxyModel::sourceModel())
@@ -65,15 +75,23 @@ void GroupingProxy::setSourceModel(QAbstractItemModel *sourceModel)
         connect(sourceModel, &QAbstractItemModel::layoutChanged,
                 this, &GroupingProxy::scheduleRebuild);
 
-        // A data change must not reset, or a rendering folder wipes the
-        // selection once per thumbnail, and it goes row by row since a source
-        // range can straddle several groups
+        // Keep selections during thumbnail updates. A folder-wide change
+        // (clipboard or Git badges) needs just one notification per group.
         connect(sourceModel, &QAbstractItemModel::dataChanged, this,
                 [this](const QModelIndex &topLeft, const QModelIndex &bottomRight,
                        const QList<int> &roles) {
             QAbstractItemModel *source = this->sourceModel();
-            if (!source)
+            if (!source || m_groupColumn < 0)
                 return;
+            if (topLeft.row() == 0 && bottomRight.row() + 1 == source->rowCount()) {
+                for (int group = 0; group < m_groups.size(); ++group) {
+                    const QModelIndex heading = index(group, 0);
+                    Q_EMIT dataChanged(index(0, topLeft.column(), heading),
+                                       index(rowCount(heading) - 1, bottomRight.column(), heading),
+                                       roles);
+                }
+                return;
+            }
             for (int row = topLeft.row(); row <= bottomRight.row(); ++row) {
                 const QModelIndex from =
                     mapFromSource(source->index(row, topLeft.column()));
@@ -97,7 +115,7 @@ void GroupingProxy::setGroupColumn(int sourceColumn)
     rebuild();
 }
 
-QString GroupingProxy::groupTitleFor(int sourceRow, int *rank) const
+QString GroupingProxy::groupTitleFor(int sourceRow, const QDate &today, int *rank) const
 {
     *rank = 0;
 
@@ -150,7 +168,6 @@ QString GroupingProxy::groupTitleFor(int sourceRow, int *rank) const
             *rank = 100;
             return tr("Unspecified");
         }
-        const QDate today = QDate::currentDate();
         const QDate date = when.date();
         const qint64 days = date.daysTo(today);
         const bool thisYear = date.year() == today.year();
@@ -206,9 +223,7 @@ QString GroupingProxy::groupTitleFor(int sourceRow, int *rank) const
 
 void GroupingProxy::rebuild()
 {
-    QList<Group> groups;
-    QHash<int, RowPosition> lookup;
-    computeGroups(&groups, &lookup);
+    const QList<Group> groups = computeGroups();
 
     // Nothing moved, so no reset, which is what keeps a selection alive while a
     // folder renders its thumbnails
@@ -217,19 +232,22 @@ void GroupingProxy::rebuild()
 
     beginResetModel();
     m_groups = groups;
-    m_rowLookup = lookup;
+    // Row numbers cover [0, count) without gaps. Rebuild the reverse map
+    // only when something moved.
+    m_rowLookup.resize(groups.isEmpty() ? 0 : sourceModel()->rowCount());
+    for (int group = 0; group < groups.size(); ++group) {
+        const QList<int> &rows = groups.at(group).rows;
+        for (int i = 0; i < rows.size(); ++i)
+            m_rowLookup[rows.at(i)] = {group, i};
+    }
     endResetModel();
 }
 
-void GroupingProxy::computeGroups(QList<Group> *outGroups,
-                                  QHash<int, RowPosition> *outLookup) const
+QList<GroupingProxy::Group> GroupingProxy::computeGroups() const
 {
-    outGroups->clear();
-    outLookup->clear();
-
     QAbstractItemModel *source = sourceModel();
     if (!source || m_groupColumn < 0)
-        return;
+        return {};
 
     // Built in source order, so files keep the listing's sort within a group,
     // and the ranks then reorder the groups themselves
@@ -238,9 +256,10 @@ void GroupingProxy::computeGroups(QList<Group> *outGroups,
     QList<Group> groups;
 
     const int rows = source->rowCount();
+    const QDate today = QDate::currentDate();
     for (int row = 0; row < rows; ++row) {
         int rank = 0;
-        const QString title = groupTitleFor(row, &rank);
+        const QString title = groupTitleFor(row, today, &rank);
 
         const auto existing = byTitle.constFind(title);
         int groupIndex;
@@ -264,17 +283,11 @@ void GroupingProxy::computeGroups(QList<Group> *outGroups,
         return ranks.at(left) < ranks.at(right);
     });
 
-    outGroups->reserve(groups.size());
+    QList<Group> sorted;
+    sorted.reserve(groups.size());
     for (int i : order)
-        outGroups->append(groups.at(i));
-
-    for (int groupIndex = 0; groupIndex < outGroups->size(); ++groupIndex) {
-        const Group &group = outGroups->at(groupIndex);
-        for (int indexInGroup = 0; indexInGroup < group.rows.size(); ++indexInGroup) {
-            const int sourceRow = group.rows.at(indexInGroup);
-            outLookup->insert(sourceRow, RowPosition{groupIndex, indexInGroup});
-        }
-    }
+        sorted.append(groups.at(i));
+    return sorted;
 }
 
 QModelIndex GroupingProxy::index(int row, int column, const QModelIndex &parent) const
@@ -345,11 +358,10 @@ QModelIndex GroupingProxy::mapFromSource(const QModelIndex &sourceIndex) const
 {
     if (!sourceIndex.isValid())
         return {};
-    const auto found = m_rowLookup.constFind(sourceIndex.row());
-    if (found == m_rowLookup.constEnd())
+    if (sourceIndex.row() >= m_rowLookup.size())
         return {};
 
-    const RowPosition position = found.value();
+    const RowPosition position = m_rowLookup.at(sourceIndex.row());
     return createIndex(position.indexInGroup, sourceIndex.column(),
                        quintptr(position.group + 1));
 }

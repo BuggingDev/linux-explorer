@@ -3,6 +3,7 @@
 #include "aero/taskdialog.h"
 #include <QString>
 
+class DetailsPane;
 class KJob;
 class QLabel;
 class QProgressBar;
@@ -27,8 +28,9 @@ public:
                        QWidget *parent = nullptr);
 
 protected:
-    // Closing the window stops the operation, since the jobs hide their progress
-    // from the desktop's tracker and would otherwise carry on unreachable
+    // Closing the window puts the operation in the background instead of
+    // stopping it: the job carries on and reports through the details
+    // pane when it lands, as the taskbar copy of this dialog would
     void closeEvent(QCloseEvent *event) override;
 
 private:
@@ -40,9 +42,16 @@ private:
     // Worded as Win7 words it, and empty when there is nothing to estimate from
     QString remainingText() const;
 
+    // The owning window's details pane, where a backgrounded operation
+    // reports; null where there is no such window
+    DetailsPane *backgroundPane() const;
+
     KJob *m_job = nullptr;
     QPushButton *m_pause = nullptr;
-    bool m_closing = false;
+
+    // Hidden by a close while the job runs: the result then only reports
+    // and closes for real
+    bool m_backgrounded = false;
 
     QLabel *m_heading = nullptr;
     QLabel *m_summary = nullptr;

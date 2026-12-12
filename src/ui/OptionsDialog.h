@@ -33,6 +33,7 @@ public:
 Q_SIGNALS:
     // Raised on Apply and OK, the window owning what a change means
     void applied();
+    void historyCleared();
 
     // Both are about the view mode, which the window holds
     void applyViewToAllFolders();
@@ -75,6 +76,8 @@ private:
     QRadioButton *m_modeExplorer = nullptr;
     QRadioButton *m_modeControlPanel = nullptr;
     QCheckBox *m_showFrequent = nullptr;
+    QCheckBox *m_openOnHome = nullptr;
+    QCheckBox *m_rememberFiles = nullptr;
 
     // View
     QTreeWidget *m_advanced = nullptr;
@@ -89,6 +92,8 @@ private:
     QTreeWidgetItem *m_restoreWindows = nullptr;
     QTreeWidgetItem *m_friendlyMode = nullptr;
     QTreeWidgetItem *m_windowsNames = nullptr;
+    QTreeWidgetItem *m_fullPathTitle = nullptr;
+    QTreeWidgetItem *m_showStatusBar = nullptr;
 
     // Search
     QRadioButton *m_namesOnly = nullptr;

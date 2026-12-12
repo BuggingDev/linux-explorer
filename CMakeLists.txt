@@ -68,6 +68,7 @@ add_executable(explorer
     src/ui/ComputerView.cpp
     src/ui/FileProgressDialog.cpp
     src/ui/FileView.cpp
+    src/ui/FileDrag.cpp
     src/ui/MapDriveDialog.cpp
     src/ui/MessageBoxes.cpp
     src/ui/MountDialog.cpp
@@ -76,6 +77,7 @@ add_executable(explorer
     src/ui/MainWindow.cpp
     src/ui/RunDialog.cpp
     src/ui/NavigationPane.cpp
+    src/ui/CollectionView.cpp
     src/ui/PreviewPane.cpp
     src/ui/DetailsPane.cpp
     src/ui/DiskUsageDialog.cpp
@@ -151,6 +153,64 @@ target_link_libraries(explorer PRIVATE
 
 if(KF6FileMetaData_FOUND)
     target_compile_definitions(explorer PRIVATE EXPLORER_HAS_FILEMETADATA)
+endif()
+
+option(BUILD_TESTING "Build Explorer tests" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+    add_executable(git-status-test tests/GitStatusTest.cpp)
+    set_target_properties(git-status-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    target_include_directories(git-status-test PRIVATE src/model)
+    add_test(NAME git-status COMMAND git-status-test)
+
+    add_executable(search-query-test tests/SearchQueryTest.cpp)
+    target_include_directories(search-query-test PRIVATE src/model)
+    target_link_libraries(search-query-test PRIVATE Qt6::Core KF6::KIOCore)
+    add_test(NAME search-query COMMAND search-query-test)
+
+    add_executable(collections-test tests/CollectionsTest.cpp src/data/Settings.cpp)
+    target_include_directories(collections-test PRIVATE src/model src/data)
+    target_link_libraries(collections-test PRIVATE Qt6::Core)
+    add_test(NAME collections COMMAND collections-test)
+
+    add_executable(navigation-test tests/NavigationTest.cpp)
+    target_include_directories(navigation-test PRIVATE src/model)
+    target_link_libraries(navigation-test PRIVATE Qt6::Core)
+    add_test(NAME navigation COMMAND navigation-test)
+
+    add_executable(directory-model-test tests/DirectoryModelTest.cpp
+        src/model/DirectoryModel.cpp src/data/Branding.cpp src/data/Settings.cpp src/aero/icons.cpp)
+    target_include_directories(directory-model-test PRIVATE src src/model src/data)
+    target_link_libraries(directory-model-test PRIVATE Qt6::Widgets Qt6::Concurrent
+        KF6::KIOCore KF6::KIOWidgets KF6::KIOFileWidgets)
+    add_test(NAME directory-model COMMAND directory-model-test)
+    set_tests_properties(directory-model PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
+
+    add_executable(explorer-ui-test tests/ExplorerUiTest.cpp
+        src/ui/TabStrip.cpp src/ui/FileDrag.cpp src/aero/text.cpp)
+    target_include_directories(explorer-ui-test PRIVATE src)
+    target_link_libraries(explorer-ui-test PRIVATE Qt6::Widgets)
+    add_test(NAME explorer-ui COMMAND explorer-ui-test)
+    set_tests_properties(explorer-ui PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 15)
+
+    add_executable(properties-dialog-test tests/PropertiesDialogTest.cpp
+        src/ui/PropertiesDialog.cpp src/ui/DiskUsageDialog.cpp src/ui/MessageBoxes.cpp
+        src/ui/FileProgressDialog.cpp src/ui/DetailsPane.cpp src/ui/AccessDialogs.cpp
+        src/model/DriveLabel.cpp src/model/FileOps.cpp src/data/Settings.cpp
+        src/model/Archives.cpp src/data/Branding.cpp src/data/ComputerInfo.cpp
+        src/aero/text.cpp src/aero/icons.cpp src/aero/arrows.cpp src/aero/artwork.cpp
+        src/aero/buttons.cpp src/aero/strips.cpp
+        src/aero/capacitybar.cpp src/aero/sounds.cpp src/aero/taskdialog.cpp)
+    target_include_directories(properties-dialog-test PRIVATE src src/model src/data src/ui)
+    target_link_libraries(properties-dialog-test PRIVATE Qt6::Widgets Qt6::Concurrent
+        Qt6::Multimedia KF6::KIOCore KF6::KIOGui KF6::KIOWidgets KF6::KIOFileWidgets
+        KF6::ConfigCore KF6::CoreAddons KF6::WidgetsAddons KF6::WindowSystem KF6::Solid
+        AeroQt $<$<BOOL:${KF6FileMetaData_FOUND}>:KF6::FileMetaData>)
+    if(KF6FileMetaData_FOUND)
+        target_compile_definitions(properties-dialog-test PRIVATE EXPLORER_HAS_FILEMETADATA)
+    endif()
+    add_test(NAME properties-dialog COMMAND properties-dialog-test)
+    set_tests_properties(properties-dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
 endif()
 
 set_target_properties(explorer PROPERTIES

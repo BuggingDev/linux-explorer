@@ -109,6 +109,8 @@ private:
     QRect tabRect(int index) const;
     QRect closeRect(int index) const;
     QRect newTabRect() const;
+    QRect overflowRect() const;
+    void showOpenTabs();
     bool closeShown(int index) const;
 
     // The tab under the point, -1 for none
@@ -129,10 +131,15 @@ private:
     void startAnim();
     void animTick();
     bool animSettled() const;
-    void paintNewTab(QPainter &painter) const;
+    void paintButton(QPainter &painter, const QRect &rect, bool overflow) const;
 
     void updateHover(const QPoint &pos);
     void endDrag();
+
+    // Reorders the dragged tab to where the pointer at dragX puts it
+    void moveDraggedTab();
+    // One strip-width step towards the drag's edge, while it rests there
+    void edgeScrollStep();
 
     // The dragged tab's name, as the window carrying it put it in the
     // drag's data for the ghost tab to wear
@@ -147,11 +154,16 @@ private:
     int m_hover = -1;
     bool m_hoverClose = false;
     bool m_hoverNew = false;
+    bool m_hoverOverflow = false;
     int m_pressedClose = -1;
     bool m_pressedNew = false;
 
     // A left press on a tab, which turns into a drag once the pointer moves
     int m_pressIndex = -1;
+    // Runs only while a tab drag rests in an edge zone of an overflowing
+    // strip, stepping the strip sideways under the held tab
+    QTimer m_edgeTimer;
+    int m_edgeDirection = 0;
     QPoint m_pressPos;
     bool m_dragging = false;
     int m_dragX = 0;

@@ -1,9 +1,12 @@
 #include "MainWindow.h"
+#include "FolderIcons.h"
 #include "Assets.h"
 #include "AccessDialogs.h"
+#include "AddressPath.h"
 #include "Branding.h"
 #include "ComputerModel.h"
 #include "ComputerView.h"
+#include "CollectionView.h"
 #include "ui/control/ControlPanelView.h"
 #include "ui/control/PageRegistry.h"
 #include "MenuEntries.h"
@@ -26,6 +29,7 @@
 #include "FrequentFolders.h"
 #include "SessionStore.h"
 #include "TabStrip.h"
+#include "TransferTargets.h"
 #include "Win7Format.h"
 #include "aero/arrows.h"
 #include "aero/buttons.h"
@@ -41,8 +45,10 @@
 #include <KIO/FileSystemFreeSpaceJob>
 #include <KIO/FileUndoManager>
 #include <KIO/Global>
+#include <kio_version.h>
 #include <KNewFileMenu>
 #include <KProtocolInfo>
+#include <KUrlMimeData>
 #include <KWindowSystem>
 #include <KMessageWidget>
 #include <KSharedConfig>
@@ -50,6 +56,7 @@
 #include <AeroQt/insetwindow.h>
 #include <AeroQt/navbuttons.h>
 
+#include <QAbstractItemView>
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
@@ -67,6 +74,7 @@
 #include <QDrag>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QFileDialog>
 #include <QFileSystemModel>
 #include <QFrame>
 #include <QGraphicsOpacityEffect>
@@ -87,7 +95,9 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
+#include <QPlainTextEdit>
 #include <QProgressBar>
+#include <QProcess>
 #include <QPropertyAnimation>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -99,6 +109,7 @@
 #include <QStringListModel>
 #include <QStatusBar>
 #include <QStyle>
+#include <QTextEdit>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -173,6 +184,35 @@ bool useIntegratedCaption()
             return exception.readEntry("HideTitleBar", false);
     }
     return false;
+}
+
+// The item a crumb's Alt gesture reports on, where the crumb's own location
+// is not itself a file item: an elevated folder reports as the plain folder,
+// a place inside an archive as the archive file, search results as the
+// folder that was searched. Null where there is nothing to report on.
+std::optional<KFileItem> propertiesItemFor(const QUrl &url)
+{
+    if (!url.isValid() || Locations::isComputer(url) || Locations::isCollection(url)
+        || Locations::isControlPanel(url) || url.scheme() == QLatin1String("trash"))
+        return std::nullopt;
+    if (url.scheme() == QLatin1String("admin")) {
+        QUrl local = url;
+        local.setScheme(QStringLiteral("file"));
+        return KFileItem(local);
+    }
+    if (Locations::isSearch(url)) {
+        const QUrl folder = Locations::searchFolder(url);
+        if (folder.isLocalFile())
+            return KFileItem(folder);
+        return std::nullopt;
+    }
+    if (Archives::isInsideArchive(url)) {
+        const QUrl archive = Archives::archiveFileFor(url);
+        if (archive.isValid())
+            return KFileItem(archive);
+        return std::nullopt;
+    }
+    return KFileItem(url);
 }
 
 class CaptionButton : public QAbstractButton {
@@ -302,6 +342,38 @@ QUrl locationForMode(const QUrl &url)
     return url;
 }
 
+const QString &wslPathTool()
+{
+    static const QString tool = QStandardPaths::findExecutable(QStringLiteral("wslpath"));
+    return tool;
+}
+
+// WSL knows the configured mount points and the current distribution's UNC
+// name. Only run it on explicit address or clipboard commands, off the UI path.
+void convertWslPath(QWidget *window, const QString &mode, const QString &path,
+                    const std::function<void(const QString &)> &done)
+{
+    auto *process = new QProcess(window);
+    QObject::connect(process, &QProcess::errorOccurred, window, [process, done](auto error) {
+        if (error == QProcess::FailedToStart) {
+            process->deleteLater();
+            done({});
+        }
+    });
+    QObject::connect(process, &QProcess::finished, window,
+                     [process, done](int code, QProcess::ExitStatus status) {
+        process->deleteLater();
+        QString result;
+        if (code == 0 && status == QProcess::NormalExit)
+            result = QString::fromUtf8(process->readAllStandardOutput());
+        if (result.endsWith(QLatin1Char('\n')))
+            result.chop(1);
+        done(result);
+    });
+    QTimer::singleShot(5000, process, &QProcess::kill);
+    process->start(wslPathTool(), {mode, path});
+}
+
 // Win7's address bar takes "Control Panel" typed as if it were a path, with
 // the page after it, so this gives the location for that text and an invalid
 // one for anything else, which is then read as an ordinary path
@@ -365,10 +437,7 @@ MainWindow *MainWindow::openWindow(const QUrl &folder, const QList<QUrl> &select
     if (!target.isValid()) {
         // A plain launch, which with the Control Panel alone opens it directly
         // rather than being redirected there with a notice
-        if (Settings::appMode() == Settings::AppMode::ControlPanelOnly)
-            target = Locations::controlPanel();
-        else
-            target = Locations::computer();
+        target = startLocation();
     }
 
     // Decided here rather than left to the new window, so a window already on
@@ -397,8 +466,17 @@ MainWindow *MainWindow::openWindow(const QUrl &folder, const QList<QUrl> &select
         window->show();
     }
 
-    if (!selection.isEmpty())
+    if (!selection.isEmpty()) {
+        // A reveal can reuse a tab whose live filter hides the requested file.
+        if (window->currentUrl().isLocalFile() && !window->m_searchBox->text().isEmpty()
+            && std::any_of(selection.cbegin(), selection.cend(), [window](const QUrl &url) {
+                return !window->m_model->indexForUrl(url).isValid();
+            })) {
+            window->m_searchBox->clear();
+            window->m_pendingScroll = -1;
+        }
         window->selectOnArrival(selection);
+    }
 
     if (redirected)
         window->showModeNotice();
@@ -546,6 +624,9 @@ MainWindow::Crumb MainWindow::driveFor(const QString &path) const
 QList<MainWindow::Crumb> MainWindow::crumbsFor(const QUrl &url) const
 {
     QList<Crumb> crumbs;
+
+    if (Locations::isCollection(url))
+        return {{url == Locations::home() ? tr("Home") : tr("Gallery"), url}};
 
     // Win7's Control Panel trail starts at the Control Panel itself rather
     // than at Computer, and each page is a crumb the way a folder is
@@ -708,7 +789,11 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     root->addWidget(m_details);
 
     setCentralWidget(central);
-    statusBar()->hide();
+    // The Win7 status bar, off unless Folder Options asks for it: one label
+    // the counts below fill in.
+    m_statusLabel = new QLabel(this);
+    statusBar()->addWidget(m_statusLabel);
+    statusBar()->setVisible(Settings::showStatusBar());
 
     // The Layout menu and Folder Options control the classic menu bar.
     buildMenuBar();
@@ -778,6 +863,7 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
         const QUrl destination = tabUrl(index);
         // Neither Computer nor the Control Panel is somewhere files can go
         if (!destination.isValid() || Locations::isComputer(destination)
+            || Locations::isCollection(destination)
             || Locations::isControlPanel(destination) || Locations::isSearch(destination)) {
             event->ignore();
             return;
@@ -806,6 +892,8 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
             [this] { FileOps::emptyTrash(this); });
     connect(m_places, &NavigationPane::connectDrivesRequested,
             this, &MainWindow::showMountDialog);
+    connect(m_places, &NavigationPane::systemPropertiesRequested,
+            this, [this] { m_actSystemProperties->trigger(); });
     connect(m_places, &NavigationPane::mapDriveRequested,
             this, &MainWindow::showMapDriveDialog);
     connect(m_places, &NavigationPane::dropped, this, &MainWindow::handleDrop);
@@ -825,6 +913,8 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     });
 
     connect(m_model, &DirectoryModel::loadingStarted, this, [this] {
+        if (isCollectionView())
+            return;
         m_loading = true;
         m_lastLoadFailed = false;
         invalidateSelection();
@@ -851,6 +941,8 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
         m_pathProgress->setValue(qMax(m_pathProgress->value(), percent));
     });
     connect(m_model, &DirectoryModel::loadingFinished, this, [this] {
+        if (isCollectionView())
+            return;
         m_loading = false;
         m_loadingTimer->stop();
         invalidateSelection();
@@ -896,6 +988,8 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     connect(m_places->placesModel(), &QAbstractItemModel::rowsRemoved, this, refreshTrail);
     connect(m_model, &DirectoryModel::errorOccurred, this,
             [this](int error, const QString &message, const QUrl &url) {
+        if (isCollectionView())
+            return;
         // An unreadable directory never completes, so the placeholder has to
         // be torn down here too
         m_loading = false;
@@ -931,10 +1025,17 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     if (!splitter.isEmpty())
         m_splitter->restoreState(splitter);
     m_fileView->setHeaderState(Settings::headerState());
+    // The defaults Apply to Folders last put on every folder
+    if (const int sortColumn = Settings::defaultSortColumn(); sortColumn >= 0)
+        m_fileView->sortBy(sortColumn, Settings::defaultSortOrder() == int(Qt::DescendingOrder)
+                                         ? Qt::DescendingOrder : Qt::AscendingOrder);
+    if (const int groupColumn = Settings::defaultGroupColumn(); groupColumn >= 0)
+        m_fileView->setGroupColumn(groupColumn);
 
     // Options the views hold rather than read, so a fresh window agrees with
     // the dialog
     m_fileView->setSingleClickToOpen(Settings::singleClickToOpen());
+    m_details->setVisible(Settings::detailsPaneVisible());
 
     // Not a navigation, opening a window not counting as one, though the mode
     // can still send it somewhere other than where it was asked to open
@@ -1027,6 +1128,11 @@ void MainWindow::buildActions()
     };
 
     m_actOpen = fileAction(tr("Open"), [this] { openItems(selectedItems()); });
+    m_actReveal = fileAction(tr("Open file location"), [this] {
+        const auto urls = selectedUrls();
+        if (urls.size() == 1 && urls.first().isLocalFile())
+            openWindow(KIO::upUrl(urls.first()), urls);
+    });
     m_actOpenNewTab = fileAction(tr("Open in new tab"), [this] {
         openInNewTabs(selectedItems());
     });
@@ -1042,16 +1148,25 @@ void MainWindow::buildActions()
     m_actCopy = fileAction(tr("Copy"), [this] {
         FileOps::copyToClipboard(selectedItems());
     }, QKeySequence::Copy);
+    m_actCopy->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_C),
+                              QKeySequence(Qt::CTRL | Qt::Key_Insert)});
     m_actPaste = fileAction(tr("Paste"), [this] {
         if (!isComputerView())
             FileOps::pasteFromClipboard(operationFolder(), this);
     }, QKeySequence::Paste);
+    m_actPaste->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_V),
+                               QKeySequence(Qt::SHIFT | Qt::Key_Insert)});
     m_actCopyPath = fileAction(tr("Copy as path"), [this] {
-        FileOps::copyPathToClipboard(selectedItems());
+        const auto items = selectedItems();
+        if (items.isEmpty() && currentUrl().isLocalFile())
+            QApplication::clipboard()->setText(
+                QStringLiteral("\"%1\"").arg(currentUrl().adjusted(QUrl::StripTrailingSlash).toLocalFile()));
+        else
+            FileOps::copyPathToClipboard(items);
     }, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C));
     m_actCreateLink = fileAction(tr("Create shortcut"), [this] {
         FileOps::createLink(selectedUrls(), operationFolder(), this);
-    });
+    }, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_V));
     m_actDelete = fileAction(tr("Delete"), [this] {
         FileOps::moveToTrash(selectedUrls(), this);
     }, QKeySequence(Qt::Key_Delete));
@@ -1070,6 +1185,8 @@ void MainWindow::buildActions()
             FileOps::showProperties(selection, this);
         }
     }, QKeySequence(Qt::ALT | Qt::Key_Return));
+    m_actProperties->setShortcuts({QKeySequence(Qt::ALT | Qt::Key_Return),
+                                   QKeySequence(Qt::ALT | Qt::Key_Enter)});
     m_actRestore = fileAction(tr("Restore"), [this] {
         FileOps::restoreFromTrash(selectedUrls(), this);
     });
@@ -1085,17 +1202,52 @@ void MainWindow::buildActions()
         FileOps::restoreFromTrash(urls, this);
     });
     m_actSelectAll = fileAction(tr("Select all"), [this] {
-        m_fileView->selectAll();
+        if (isCollectionView())
+            m_collection->selectAll();
+        else
+            m_fileView->selectAll();
     }, QKeySequence::SelectAll);
     m_actInvertSelection = fileAction(tr("Invert selection"), [this] {
-        m_fileView->invertSelection();
+        // The collection on show, not the file list hidden behind it
+        if (isCollectionView())
+            m_collection->invertSelection();
+        else
+            m_fileView->invertSelection();
     });
 
-    m_actUndo = windowAction(tr("Undo"), [] { FileOps::undo(); }, QKeySequence::Undo);
+    m_actUndo = windowAction(tr("Undo"), [this] {
+        // With a text field holding the keyboard, Ctrl+Z undoes the text
+        // there; the event filter answers it instead of this action.
+        if (qobject_cast<QLineEdit *>(QApplication::focusWidget()))
+            return;
+        KIO::FileUndoManager::self()->uiInterface()->setParentWidget(this);
+        FileOps::undo();
+    }, QKeySequence::Undo);
     m_actUndo->setEnabled(FileOps::isUndoAvailable());
+#if KIO_VERSION >= QT_VERSION_CHECK(6, 17, 0)
+    auto *manager = KIO::FileUndoManager::self();
+    // Window wide like Undo, since the two are one pair: Ctrl+Y and
+    // Ctrl+Shift+Z, with the same text-field guard as Undo.
+    m_actRedo = windowAction(tr("Redo"), [this, manager] {
+        if (qobject_cast<QLineEdit *>(QApplication::focusWidget()))
+            return;
+        manager->uiInterface()->setParentWidget(this);
+        manager->redo();
+    }, QKeySequence(Qt::CTRL | Qt::Key_Y));
+    m_actRedo->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Y),
+                             QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z)});
+    m_actRedo->setEnabled(manager->isRedoAvailable());
+    if (!manager->redoText().isEmpty())
+        m_actRedo->setText(manager->redoText());
+    connect(manager, &KIO::FileUndoManager::redoAvailable, m_actRedo, &QAction::setEnabled);
+    connect(manager, &KIO::FileUndoManager::redoTextChanged, this, [this](const QString &text) {
+        m_actRedo->setText(text.isEmpty() ? tr("Redo") : text);
+    });
+#endif
 
     m_actRefresh = windowAction(tr("Refresh"), &MainWindow::refresh,
                                 QKeySequence(Qt::Key_F5));
+    m_actRefresh->setShortcuts({QKeySequence(Qt::Key_F5), QKeySequence(Qt::CTRL | Qt::Key_R)});
     m_actEmptyTrash = windowAction(tr("Empty Recycle Bin"), [this] {
         FileOps::emptyTrash(this);
     });
@@ -1115,9 +1267,12 @@ void MainWindow::buildActions()
     m_actReopenTab = windowAction(tr("Reopen closed tab"), &MainWindow::reopenClosedTab,
                                   QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_T));
     m_actReopenTab->setEnabled(false);
-    m_actClose = windowAction(tr("Close"), [this] { close(); });
+    m_actClose = windowAction(tr("Close"), [this] { close(); },
+                              QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_W));
     m_actUp = windowAction(tr("Up one level"), &MainWindow::goUp,
                            QKeySequence(Qt::ALT | Qt::Key_Up));
+    m_actUp->setShortcuts({QKeySequence(Qt::ALT | Qt::Key_Up),
+                           QKeySequence(Qt::CTRL | Qt::Key_Up)});
     m_actConnectDrives = windowAction(tr("Connect drives..."),
                                       &MainWindow::showMountDialog);
     m_actMapDrive = windowAction(tr("Map network drive..."),
@@ -1138,30 +1293,29 @@ void MainWindow::buildActions()
                                     &MainWindow::openAsAdministrator);
 
     m_actPreviewPane = windowAction(tr("Preview pane"), [this](bool on) {
+        Settings::setPreviewPaneVisible(on);
         // Remembered but not shown on a Control Panel page, which has no files
         m_previewPane->setVisible(on && !isControlPanelView());
         if (on)
             m_previewPane->setItems(selectedItems());
     }, QKeySequence(Qt::ALT | Qt::Key_P));
     m_actPreviewPane->setCheckable(true);
+    m_actPreviewPane->setChecked(Settings::previewPaneVisible());
 
     m_actDetailsPane = windowAction(tr("Details pane"), [this](bool on) {
+        Settings::setDetailsPaneVisible(on);
         m_details->setVisible(on && !isControlPanelView());
-    });
+    }, QKeySequence(Qt::ALT | Qt::SHIFT | Qt::Key_P));
     m_actDetailsPane->setCheckable(true);
-    m_actDetailsPane->setChecked(true);
+    m_actDetailsPane->setChecked(Settings::detailsPaneVisible());
 
-    m_actShare = fileAction(tr("Share with"), [this] {
-        const QList<KFileItem> items = selectedItems();
-        if (items.isEmpty())
-            return;
-        QMenu menu(this);
-        m_itemActions->setItemListProperties(KFileItemListProperties(KFileItemList(items)));
-        m_itemActions->addActionsTo(&menu);
-        if (menu.isEmpty())
-            m_details->showMessage(tr("No sharing services are installed."));
+    m_actNewFolder = windowAction(tr("New folder"), &MainWindow::createNewFolder,
+                                  QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N));
+    m_actOpenControlPanel = windowAction(tr("Open Control Panel"), [this] {
+        if (Settings::appMode() == Settings::AppMode::ExplorerOnly)
+            openSystemApplication({QStringLiteral("systemsettings")});
         else
-            menu.exec(QCursor::pos());
+            navigateTo(Locations::controlPanel());
     });
 
     m_actShowHidden = windowAction(tr("Show hidden files"), [this](bool on) {
@@ -1174,6 +1328,8 @@ void MainWindow::buildActions()
                                        [this](bool on) {
         Settings::setHideKnownExtensions(on);
         m_model->refreshDisplayNames();
+        if (isCollectionView())
+            reloadCollection();
     });
     m_actHideExtensions->setCheckable(true);
     m_actHideExtensions->setChecked(Settings::hideKnownExtensions());
@@ -1239,6 +1395,7 @@ void MainWindow::buildActions()
         {QT_TR_NOOP("Name"),          DirectoryModel::Name},
         {QT_TR_NOOP("Date modified"), DirectoryModel::ModifiedTime},
         {QT_TR_NOOP("Date created"),  DirectoryModel::CreationTime},
+        {QT_TR_NOOP("Date accessed"), DirectoryModel::AccessTime},
         {QT_TR_NOOP("Type"),          DirectoryModel::Type},
         {QT_TR_NOOP("Size"),          DirectoryModel::Size},
     };
@@ -1305,12 +1462,15 @@ void MainWindow::buildMenuBar()
     file->addAction(m_actNewWindow);
     file->addAction(m_actNewTab);
     file->addAction(m_actReopenTab);
+    addClosedTabsMenu(file);
     file->addSeparator();
     file->addAction(m_actCloseTab);
     file->addAction(m_actClose);
 
     QMenu *edit = bar->addMenu(tr("&Edit"));
     edit->addAction(m_actUndo);
+    if (m_actRedo)
+        edit->addAction(m_actRedo);
     edit->addSeparator();
     edit->addAction(m_actCut);
     edit->addAction(m_actCopy);
@@ -1357,7 +1517,11 @@ void MainWindow::buildMenuBar()
                   [this] { navigateTo(Locations::computer()); });
     m_actGoControlPanel = go->addAction(tr("Control Panel"), this,
                                         [this] { navigateTo(Locations::controlPanel()); });
-    go->addAction(tr("Home"), this, [this] {
+    auto *home = go->addAction(tr("Home"), this, [this] { navigateTo(Locations::home()); });
+    home->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Home));
+    addAction(home);
+    go->addAction(tr("Gallery"), this, [this] { navigateTo(Locations::gallery()); });
+    go->addAction(tr("User folder"), this, [this] {
         navigateTo(QUrl::fromLocalFile(QDir::homePath()));
     });
     go->addAction(tr("Recycle Bin"), this, [this] {
@@ -1384,17 +1548,33 @@ void MainWindow::setupShortcuts()
     // Backspace for back is added because Qt's standard sequence omits it here,
     // and a focused text field claims it first through an override, so binding
     // it window wide is safe
-    add({QKeySequence(QKeySequence::Back), QKeySequence(Qt::Key_Backspace)},
+    add({QKeySequence(Qt::ALT | Qt::Key_Left), QKeySequence(Qt::Key_Back),
+         QKeySequence(Qt::Key_Backspace)},
         [this] { goBack(); });
-    add({QKeySequence(QKeySequence::Forward)}, [this] { goForward(); });
-
-    add({QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N)},
-        &MainWindow::createNewFolder);
+    add({QKeySequence(Qt::ALT | Qt::Key_Right), QKeySequence(Qt::Key_Forward)},
+        [this] { goForward(); });
 
     // One of these also drops the history
     add({QKeySequence(Qt::CTRL | Qt::Key_L), QKeySequence(Qt::ALT | Qt::Key_D)},
         [this] { focusPathEdit(false); });
-    add({QKeySequence(Qt::Key_F4)}, [this] { focusPathEdit(true); });
+    add({QKeySequence(Qt::Key_F4), QKeySequence(Qt::ALT | Qt::Key_Down)},
+        [this] { focusPathEdit(true); });
+
+    add({QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_E)}, [this] {
+        if (isControlPanelView())
+            return;
+        QUrl folder = operationFolder();
+        const auto items = selectedItems();
+        if (isComputerView()) {
+            const auto drive = m_computerView->selectedIndex().data(ComputerModel::UrlRole).toUrl();
+            if (drive.isValid())
+                folder = drive;
+        } else if (items.size() == 1 && items.first().isDir()) {
+            folder = items.first().url();
+        }
+        m_places->show();
+        m_places->revealFolder(folder.isValid() ? folder : currentUrl());
+    });
 
     add({QKeySequence(Qt::CTRL | Qt::Key_E), QKeySequence(Qt::CTRL | Qt::Key_F),
          QKeySequence(Qt::Key_F3)},
@@ -1417,7 +1597,10 @@ void MainWindow::setupShortcuts()
     }
 
     add({QKeySequence(Qt::Key_F6)}, [this] { cyclePanes(true); });
+    add({QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_K)},
+        [this] { duplicateTab(m_currentTab); });
     add({QKeySequence(Qt::SHIFT | Qt::Key_F6)}, [this] { cyclePanes(false); });
+    add({QKeySequence(Qt::Key_F10)}, [this] { activateClassicMenu(); });
 
     add({QKeySequence(Qt::Key_F11)}, [this] {
         // Going full screen takes the frame and its glass area with it, and Qt
@@ -1427,6 +1610,235 @@ void MainWindow::setupShortcuts()
         else
             showFullScreen();
     });
+}
+
+void MainWindow::activateClassicMenu()
+{
+    auto *bar = menuBar();
+    if (bar->isHidden()) {
+        m_temporaryMenuBar = true;
+        bar->show();
+    }
+    bar->setFocus(Qt::MenuBarFocusReason);
+    if (!bar->actions().isEmpty())
+        bar->setActiveAction(bar->actions().first());
+}
+
+bool MainWindow::handleListKey(QWidget *focus, QKeyEvent *key)
+{
+    // Only the view itself, never its inline editor or a neighbouring pane.
+    auto *view = qobject_cast<QAbstractItemView *>(focus);
+    if (!view)
+        return false;
+    const bool drive = m_computerView->isAncestorOf(view);
+    const bool collection = isCollectionView() && m_collection->focusProxy() == view;
+    const bool files = m_fileView->currentView() == view;
+    if (!drive && !collection && !files)
+        return false;
+
+    const auto mods = key->modifiers() & ~Qt::KeypadModifier;
+    if (files && key->key() == Qt::Key_D && mods == Qt::ControlModifier) {
+        // Ctrl+D never invokes permanent deletion, even in the Recycle Bin.
+        // A disabled action does not swallow the chord.
+        if (key->isAutoRepeat() || !m_actDelete->isEnabled())
+            return key->isAutoRepeat();
+        m_actDelete->trigger();
+        return true;
+    }
+    if ((key->key() == Qt::Key_F10 && mods == Qt::ShiftModifier)
+        || (key->key() == Qt::Key_Menu && mods == Qt::NoModifier)) {
+        const QRect visible = view->visualRect(view->currentIndex()).intersected(view->viewport()->rect());
+        const QPoint pos = view->viewport()->mapToGlobal(
+            visible.isEmpty() ? QPoint(8, 8) : visible.center());
+        if (drive)
+            showComputerContextMenu(m_computerView->selectedIndex().data(ComputerModel::UrlRole).toUrl(), pos);
+        else if (collection)
+            Q_EMIT m_collection->menuRequested(pos);
+        else
+            showContextMenu(pos, !selectedItems().isEmpty());
+        return true;
+    }
+    const QUrl driveUrl = drive
+        ? m_computerView->selectedIndex().data(ComputerModel::UrlRole).toUrl() : QUrl();
+    // On the drives page the path chords work where the file commands do
+    // not: Ctrl+C copies the drive, Ctrl+Shift+C its path. Delete stays
+    // disabled, as it always has been here.
+    if (drive && driveUrl.isValid() && key->key() == Qt::Key_C
+        && mods.testFlag(Qt::ControlModifier)) {
+        if (!key->isAutoRepeat()) {
+            if (mods.testFlag(Qt::ShiftModifier))
+                FileOps::copyPathToClipboard({KFileItem(driveUrl)});
+            else
+                FileOps::copyToClipboard({KFileItem(driveUrl)});
+        }
+        return true;
+    }
+    if (key->key() != Qt::Key_Return && key->key() != Qt::Key_Enter)
+        return false;
+    // Holding Enter down must not stack dialogs or opens: only the first
+    // press of a chord acts, the repeats are consumed quietly.
+    if (key->isAutoRepeat())
+        return true;
+    // Alt is tested as a flag, not an exact match, so Alt+Shift, Alt+Ctrl
+    // and AltGr reach Properties too. A branch whose action is disabled
+    // does not swallow the chord; the view gets it instead.
+    if (mods.testFlag(Qt::AltModifier)) {
+        if (drive && driveUrl.isValid()) {
+            FileOps::showProperties({KFileItem(driveUrl)}, this);
+            return true;
+        }
+        if (drive) {
+            m_actSystemProperties->trigger();
+            return true;
+        }
+        if (m_actProperties->isEnabled()) {
+            m_actProperties->trigger();
+            return true;
+        }
+        return false;
+    }
+    if (mods == Qt::ShiftModifier) {
+        if (drive && driveUrl.isValid()) {
+            openNewWindow(driveUrl);
+            return true;
+        }
+        if (!drive && m_actOpenNewWindow->isEnabled()) {
+            m_actOpenNewWindow->trigger();
+            return true;
+        }
+        return false;
+    }
+    if (mods == Qt::ControlModifier || mods == (Qt::ControlModifier | Qt::ShiftModifier)) {
+        const bool activate = mods.testFlag(Qt::ShiftModifier);
+        if (drive && driveUrl.isValid()) {
+            openInNewTab(driveUrl, activate);
+            return true;
+        }
+        if (!drive && m_actOpenNewTab->isEnabled()) {
+            openInNewTabs(selectedItems(), activate);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool MainWindow::handleNavKey(QWidget *focus, QKeyEvent *key)
+{
+    if (!focus || !m_places->isAncestorOf(focus))
+        return false;
+
+    const QUrl url = m_places->selectedUrl();
+    const auto mods = key->modifiers() & ~Qt::KeypadModifier;
+    const int code = key->key();
+    const bool ctrl = mods.testFlag(Qt::ControlModifier);
+    const bool shift = mods.testFlag(Qt::ShiftModifier);
+
+    // Where a paste or a shortcut lands: the selected folder, or the
+    // folder above a selected file. Headings have nowhere to land.
+    const auto pasteTarget = [url]() -> QUrl {
+        if (url.isLocalFile())
+            return QFileInfo(url.toLocalFile()).isDir() ? url : KIO::upUrl(url);
+        if (url.isValid() && !Locations::isComputer(url) && !Locations::isCollection(url)
+            && url.scheme() != QLatin1String("trash"))
+            return url;
+        return {};
+    };
+
+    if (ctrl && shift && code == Qt::Key_C) {
+        if (!url.isValid())
+            return false;
+        FileOps::copyPathToClipboard({KFileItem(url)});
+        return true;
+    }
+    if (ctrl && !shift && code == Qt::Key_C) {
+        if (!url.isValid())
+            return false;
+        FileOps::copyToClipboard({KFileItem(url)});
+        return true;
+    }
+    if (ctrl && !shift && code == Qt::Key_X) {
+        if (!url.isValid())
+            return false;
+        FileOps::cutToClipboard({KFileItem(url)});
+        return true;
+    }
+    if (ctrl && shift && code == Qt::Key_V) {
+        const QUrl target = pasteTarget();
+        if (!target.isValid())
+            return false;
+        const QMimeData *mime = QApplication::clipboard()->mimeData();
+        const QList<QUrl> urls = mime ? KUrlMimeData::urlsFromMimeData(mime) : QList<QUrl>();
+        if (urls.isEmpty())
+            return false;
+        FileOps::createLink(urls, target, this);
+        return true;
+    }
+    if ((ctrl && !shift && code == Qt::Key_V)
+        || (!ctrl && shift && code == Qt::Key_Insert)) {
+        const QUrl target = pasteTarget();
+        if (!target.isValid())
+            return false;
+        FileOps::pasteFromClipboard(target, this);
+        return true;
+    }
+    if (code == Qt::Key_Delete && !ctrl && url.isLocalFile()
+        && url.scheme() != QLatin1String("trash")) {
+        if (key->isAutoRepeat())
+            return true;
+        if (shift)
+            FileOps::deletePermanently({url}, this);
+        else
+            FileOps::moveToTrash({url}, this);
+        return true;
+    }
+    if (code == Qt::Key_F2 && !ctrl && !shift && url.isLocalFile()) {
+        if (key->isAutoRepeat())
+            return true;
+        bool ok = false;
+        const QString entered = QInputDialog::getText(
+            this, tr("Rename"), tr("Name:"), QLineEdit::Normal,
+            QFileInfo(url.toLocalFile()).fileName(), &ok);
+        if (ok)
+            FileOps::rename(url, entered, this);
+        return true;
+    }
+    // Ctrl+A stays with the tree's own handling, and everything else is
+    // not this pane's business.
+    return false;
+}
+
+bool MainWindow::handleZoomKey(QWidget *focus, QKeyEvent *key)
+{
+    // A text field keeps its chords; the view sizes are the list's concern.
+    if (qobject_cast<QLineEdit *>(focus) || qobject_cast<QTextEdit *>(focus)
+        || qobject_cast<QPlainTextEdit *>(focus))
+        return false;
+    if (isControlPanelView() || isCollectionView())
+        return false;
+
+    const auto mods = key->modifiers();
+    if (!mods.testFlag(Qt::ControlModifier))
+        return false;
+    const int code = key->key();
+    // Ctrl+numpad-Plus keeps its column-fit meaning in Details, so the
+    // zoom takes the main keyboard's Plus and Equal instead; fit-to-width
+    // is also on Ctrl+* there.
+    if (code == Qt::Key_Plus && mods.testFlag(Qt::KeypadModifier))
+        return false;
+    if (code == Qt::Key_Plus || code == Qt::Key_Equal) {
+        zoomBySteps(-1);
+        return true;
+    }
+    if (code == Qt::Key_Minus) {
+        zoomBySteps(1);
+        return true;
+    }
+    if (code == Qt::Key_0) {
+        resetZoom();
+        return true;
+    }
+    return false;
 }
 
 void MainWindow::focusPathEdit(bool dropHistory)
@@ -1455,8 +1867,7 @@ void MainWindow::showPathHistoryMenu()
         connect(action, &QAction::triggered, this, [this, path] {
             QUrl target = controlPanelFromTyped(path);
             if (!target.isValid()) {
-                target = QUrl::fromUserInput(path, QDir::homePath(),
-                                             QUrl::AssumeLocalFile);
+                target = AddressPath::resolve(path, currentUrl());
             }
             if (target.isValid())
                 navigateTo(target);
@@ -1515,6 +1926,8 @@ void MainWindow::cyclePanes(bool forward)
                 endPathEdit();
             if (isComputerView())
                 m_computerView->focusView();
+            else if (isCollectionView())
+                m_collection->setFocus(Qt::TabFocusReason);
             else if (isControlPanelView())
                 m_controlPanelView->setFocus(Qt::TabFocusReason);
             else
@@ -1624,30 +2037,13 @@ void MainWindow::buildNavigationBar()
             connect(action, &QAction::triggered, this, [this, i] {
                 // Moves within the history rather than pushing an entry, so
                 // forward can still return
-                if (i < 0 || i >= m_history.size())
-                    return;
-                m_historyIndex = i;
-                navSound()->play();
-                showLocation(m_history.at(i));
-                updateNavButtons();
+                visitHistory(i);
             });
         }
     });
     historyButtons->setMenu(recentMenu);
     historyButtons->menuButton()->setAccessibleName(tr("Recent locations"));
     historyButtons->menuButton()->setToolTip(tr("Recent locations"));
-
-    QPainterPath upArrow;
-    upArrow.addPolygon(QPolygonF{{5, 0}, {10, 5}, {7, 5}, {7, 10},
-                                 {3, 10}, {3, 5}, {0, 5}, {5, 0}});
-    QPushButton *upButton = Aero::NavButtons::makeOrb(upArrow, navRow);
-    upButton->setAccessibleName(m_actUp->text());
-    upButton->setToolTip(tr("Up one level (Alt+Up)"));
-    connect(upButton, &QPushButton::clicked, m_actUp, &QAction::trigger);
-    connect(m_actUp, &QAction::changed, upButton, [upButton, action = m_actUp] {
-        upButton->setEnabled(action->isEnabled());
-    });
-    layout->addWidget(upButton);
 
     // On the theme's glass texture so the box matches the search field, and
     // scoped by name so the child labels are unaffected
@@ -1665,6 +2061,7 @@ void MainWindow::buildNavigationBar()
     pathBoxLayout->setSpacing(0);
 
     auto *crumbArea = new QWidget;
+    crumbArea->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_pathLayout = new QHBoxLayout(crumbArea);
     m_pathLayout->setContentsMargins(4, 0, 4, 0);
     m_pathLayout->setSpacing(4);
@@ -1731,8 +2128,12 @@ void MainWindow::buildNavigationBar()
     m_searchBox->setFixedHeight(24);
     m_searchBox->setClearButtonEnabled(false);
     // The Win7 glyph comes first, with the standard name as the fallback
-    m_searchBox->addAction(Aero::themeIcon({"gtk-search", "system-search"}),
-                           QLineEdit::TrailingPosition);
+    m_searchIcon = m_searchBox->addAction(Aero::themeIcon({"gtk-search", "system-search"}),
+                                         QLineEdit::TrailingPosition);
+    m_clearSearch = m_searchBox->addAction(Aero::themeIcon({"edit-clear", "window-close"}),
+                                          QLineEdit::TrailingPosition);
+    m_clearSearch->setToolTip(tr("Clear search (Esc)"));
+    connect(m_clearSearch, &QAction::triggered, this, &MainWindow::clearSearch);
     m_searchBox->setToolTip(tr("Filters this folder as you type. Press Enter to "
                                "search subfolders as well. Filters: kind:image, "
                                "ext:pdf, size:>10MB, date:week."));
@@ -1742,19 +2143,12 @@ void MainWindow::buildNavigationBar()
     completer->setCompletionMode(QCompleter::PopupCompletion);
     m_searchBox->setCompleter(completer);
 
-    // Italic only while the placeholder shows
-    connect(m_searchBox, &QLineEdit::textChanged, m_searchBox,
-            [this](const QString &text) {
-        QFont font = m_searchBox->font();
-        font.setItalic(text.isEmpty());
-        m_searchBox->setFont(font);
-    });
-    QFont searchFont = m_searchBox->font();
-    searchFont.setItalic(true);
-    m_searchBox->setFont(searchFont);
+    updateSearchFont();
 
     connect(qApp, &QApplication::focusChanged, m_searchBox,
-            [this](QWidget *, QWidget *now) {
+            [this](QWidget *before, QWidget *now) {
+        if (before != m_searchBox && now != m_searchBox)
+            return;
         if (now == m_searchBox) {
             m_searchBox->setStyleSheet(
                 QStringLiteral("QLineEdit { border: 1px solid %1; border-radius: 2px;"
@@ -1768,17 +2162,14 @@ void MainWindow::buildNavigationBar()
     });
 
     connect(m_searchBox, &QLineEdit::textChanged, this, [this](const QString &text) {
+        updateSearchFont();
+        if (isCollectionView()) {
+            m_collection->setFilter(text);
+            return;
+        }
         // The filter words narrow the listing on their own attributes, the
         // remaining words doing the name match, inside search results too
-        const SearchQuery query = SearchQueryParser::parse(text);
-        m_model->setNameFilter(query.term);
-        if (query.hasFilters()) {
-            m_model->setItemFilter([query](const KFileItem &item) {
-                return query.matches(item);
-            });
-        } else if (!Locations::isSearch(currentUrl())) {
-            m_model->setItemFilter({});
-        }
+        applySearchFilters(SearchQueryParser::parse(text), currentUrl(), true);
         updateDetailsPane();
         updateListMessage();
     });
@@ -1820,6 +2211,10 @@ void MainWindow::layoutPathProgress()
 
 QIcon MainWindow::locationIcon(const QUrl &url) const
 {
+    if (url == Locations::home())
+        return Aero::themeIcon({"go-home", "user-home"});
+    if (url == Locations::gallery())
+        return Aero::themeIcon({"folder-pictures", "image-x-generic"});
     if (Locations::isComputer(url))
         return Aero::themeIcon({"computer", "computer-laptop"});
     if (Locations::isControlPanel(url))
@@ -1834,7 +2229,7 @@ QIcon MainWindow::locationIcon(const QUrl &url) const
     if (index.isValid() && places->url(index).matches(url, QUrl::StripTrailingSlash))
         return places->icon(index);
 
-    return QIcon::fromTheme(KIO::iconNameForUrl(url), Aero::themeIcon({"folder"}));
+    return FolderIcons::folder(url, KIO::iconNameForUrl(url));
 }
 
 void MainWindow::setControlPanelLayout(bool controlPanel)
@@ -1868,16 +2263,18 @@ void MainWindow::setControlPanelLayout(bool controlPanel)
 
 void MainWindow::clearPathLayout()
 {
+    // Hiding the editor sends FocusOut synchronously.
+    m_pathEdit = nullptr;
+    m_crumbParts.clear();
     while (QLayoutItem *item = m_pathLayout->takeAt(0)) {
         if (QWidget *widget = item->widget()) {
             m_crumbArrows.remove(widget);
+            m_crumbLinks.remove(widget);
+            widget->hide();
             widget->deleteLater();
         }
         delete item;
     }
-    // Cleared before the deferred deletes run, so anything reacting to the
-    // editor losing focus sees edit mode as already finished
-    m_pathEdit = nullptr;
 }
 
 void MainWindow::beginPathEdit()
@@ -1894,6 +2291,10 @@ void MainWindow::beginPathEdit()
     QString editText = url.toString();
     if (url.isLocalFile() || elevated)
         editText = displayPath(url);
+    if (Locations::isCollection(url))
+        editText = url == Locations::home() ? tr("Home") : tr("Gallery");
+    if (Locations::isComputer(url))
+        editText = tr("Computer");
 
     // Spelled out as its trail, the way Win7 shows it and what the field
     // accepts back
@@ -1918,7 +2319,10 @@ void MainWindow::beginPathEdit()
     auto *fsModel = new QFileSystemModel(m_pathEdit);
     fsModel->setRootPath(QStringLiteral("/"));
 
-    auto fsModelFilter = QDir::Dirs | QDir::Drives | QDir::NoDotAndDotDot;
+    // Files as well as folders, so a typed file path completes and can be
+    // opened from the address bar; recent paths stay on the F4 menu above
+    // it, where they can be picked whole rather than completed.
+    auto fsModelFilter = QDir::Dirs | QDir::Drives | QDir::Files | QDir::NoDotAndDotDot;
 
     if (m_model->showHiddenFiles())
         fsModelFilter |= QDir::Hidden;
@@ -1929,68 +2333,107 @@ void MainWindow::beginPathEdit()
     completer->setCaseSensitivity(Qt::CaseInsensitive);
     m_pathEdit->setCompleter(completer);
 
-    connect(m_pathEdit, &QLineEdit::returnPressed, this, [this] {
-        QString text = m_pathEdit->text().trimmed();
-        if (text.isEmpty()) {
-            endPathEdit();
-            return;
-        }
-
-        // Not a path at all, but Win7 takes it in the same field
-        const QUrl controlPanel = controlPanelFromTyped(text);
-        if (controlPanel.isValid()) {
-            Settings::addRecentPath(text);
-            if (controlPanel.matches(currentUrl(), QUrl::StripTrailingSlash))
-                endPathEdit();
-            else
-                navigateTo(controlPanel);
-            return;
-        }
-
-        if (text.startsWith(QLatin1Char('~')))
-            text.replace(0, 1, QDir::homePath());
-
-        QUrl target = QUrl::fromUserInput(text, QDir::homePath(),
-                                          QUrl::AssumeLocalFile);
-
-        // Or a nonexistent path pushes a history entry and shows nothing at all
-        if (target.isLocalFile()) {
-            const QFileInfo info(target.toLocalFile());
-            if (info.isFile()) {
-                // A file rather than a folder, which Win7 opens and stays put
-                endPathEdit();
-                FileOps::openItem(KFileItem(target), this);
-                return;
-            }
-            if (!info.isDir()) {
-                m_details->showMessage(tr("Windows can't find '%1'. Check the "
-                                          "spelling and try again.").arg(text));
-                endPathEdit();
-                return;
-            }
-        }
-
-        // Only paths that survived the checks, so the dropdown lists places
-        // that exist, and recorded as typed since elevation is the window's
-        if (target.isValid())
-            Settings::addRecentPath(text);
-
-        // A path typed into an elevated window stays elevated, as its crumbs do
-        if (target.isLocalFile() && currentUrl().scheme() == QLatin1String("admin"))
-            target.setScheme(QStringLiteral("admin"));
-
-        // Navigating rebuilds the trail and destroys the editor, so when it
-        // declines to move the trail has to be put back by hand
-        const bool movesSomewhere = target.isValid()
-            && !target.matches(currentUrl(), QUrl::StripTrailingSlash);
-        if (movesSomewhere)
-            navigateTo(target);
-        else
-            endPathEdit();
-    });
-
+    connect(m_pathEdit, &QLineEdit::returnPressed, this, [this] { submitAddress(false); });
     m_pathEdit->setFocus();
     m_pathEdit->selectAll();
+}
+
+void MainWindow::submitAddress(bool newTab)
+{
+    if (!m_pathEdit)
+        return;
+    const QString text = AddressPath::unquote(m_pathEdit->text());
+    if (text.isEmpty()) {
+        endPathEdit();
+        return;
+    }
+    if (AddressPath::isWindows(text) && !wslPathTool().isEmpty()) {
+        QPointer<QLineEdit> editor = m_pathEdit;
+        convertWslPath(this, QStringLiteral("-u"), text, [this, editor, text, newTab](const QString &path) {
+            // The user may have pressed Escape or edited the address in the meantime.
+            if (!editor || editor != m_pathEdit || AddressPath::unquote(editor->text()) != text)
+                return;
+            if (!QDir::isAbsolutePath(path)) {
+                m_details->showMessage(tr("Cannot open this Windows path in the current distribution."));
+                editor->selectAll();
+                return;
+            }
+            openAddress(path, newTab);
+        });
+        return;
+    }
+    openAddress(text, newTab);
+}
+
+void MainWindow::openAddress(const QString &text, bool newTab)
+{
+    QUrl target = controlPanelFromTyped(text);
+    if (text.compare(tr("Home"), Qt::CaseInsensitive) == 0)
+        target = Locations::home();
+    else if (text.compare(tr("Gallery"), Qt::CaseInsensitive) == 0)
+        target = Locations::gallery();
+    else if (text.compare(tr("Computer"), Qt::CaseInsensitive) == 0)
+        target = Locations::computer();
+    else if (!target.isValid())
+        target = AddressPath::resolve(text, currentUrl());
+
+    if (target.isLocalFile()) {
+        const QFileInfo info(target.toLocalFile());
+        if (info.isFile()) {
+            endPathEdit();
+            if (newTab) {
+                openInNewTab(KIO::upUrl(target), true);
+                selectOnArrival({target});
+            } else {
+                noteFile(target);
+                FileOps::openItem(KFileItem(target), this);
+            }
+            return;
+        }
+        if (!info.isDir()) {
+            m_details->showMessage(tr("Windows can't find '%1'. Check the spelling and try again.").arg(text));
+            m_pathEdit->selectAll();
+            return;
+        }
+        // A relative address in the history must still lead to the same
+        // location once the user has moved to another folder.
+        Settings::addRecentPath(target.toLocalFile());
+        if (currentUrl().scheme() == QLatin1String("admin"))
+            target.setScheme(QStringLiteral("admin"));
+    } else if (target.isValid() && !Locations::isCollection(target) && !Locations::isComputer(target)) {
+        Settings::addRecentPath(Locations::isControlPanel(target) ? text : target.toDisplayString());
+    }
+
+    if (newTab) {
+        endPathEdit();
+        openInNewTab(target, true);
+    } else if (target.isValid() && !target.matches(currentUrl(), QUrl::StripTrailingSlash)) {
+        navigateTo(target);
+    } else {
+        endPathEdit();
+    }
+}
+
+void MainWindow::addPathActions(QMenu &menu, const QUrl &url, bool includeLocal)
+{
+    if (!url.isLocalFile())
+        return;
+    const auto path = url.adjusted(QUrl::StripTrailingSlash).toLocalFile();
+    if (includeLocal) {
+        menu.addAction(tr("Copy folder path"), this, [path] {
+            QApplication::clipboard()->setText(path);
+        });
+    }
+    if (!wslPathTool().isEmpty()) {
+        menu.addAction(tr("Copy as Windows path"), this, [this, path] {
+            convertWslPath(this, QStringLiteral("-w"), path, [this](const QString &windows) {
+                if (windows.isEmpty())
+                    m_details->showMessage(tr("Could not convert this path for Windows."));
+                else
+                    QApplication::clipboard()->setText(windows);
+            });
+        });
+    }
 }
 
 void MainWindow::endPathEdit()
@@ -2003,6 +2446,13 @@ void MainWindow::endPathEdit()
 void MainWindow::setCrumbTrail(const QUrl &url)
 {
     clearPathLayout();
+
+    // The empty ground around the trail is the current folder, for drops
+    // and for the Alt gesture alike.
+    if (QWidget *area = m_pathLayout->parentWidget()) {
+        m_crumbLinks.insert(area, url);
+        area->setAcceptDrops(true);
+    }
 
     // Each arrow drops the children of the crumb to its left, so it is
     // registered against that crumb, and the first one lists the places instead
@@ -2024,10 +2474,14 @@ void MainWindow::setCrumbTrail(const QUrl &url)
         connect(arrow, &Aero::LinkLabel::clicked, this,
                 [this, arrow] { showCrumbMenu(arrow); });
         m_pathLayout->addWidget(arrow);
+        return arrow;
     };
 
     auto *icon = new QLabel;
     icon->setPixmap(locationIcon(url).pixmap(16, 16));
+    // The leading icon stands for the current folder too
+    m_crumbLinks.insert(icon, url);
+    icon->setAcceptDrops(true);
     m_pathLayout->addWidget(icon);
     addArrow(QUrl());
 
@@ -2036,30 +2490,69 @@ void MainWindow::setCrumbTrail(const QUrl &url)
     for (int i = 0; i < crumbs.size(); ++i) {
         const Crumb &crumb = crumbs.at(i);
 
-        if (i > 0)
-            addArrow(crumbs.at(i - 1).target);
-
         const bool isLast = (i == crumbs.size() - 1);
         if (isLast) {
-            m_pathLayout->addWidget(Aero::label(crumb.label));
+            auto *label = Aero::label(crumb.label);
+            label->setTextFormat(Qt::PlainText);
+            label->setToolTip(crumb.label.toHtmlEscaped());
+            // The current crumb is a link for the Alt gesture and for
+            // drops, though a plain click on it still edits the path
+            m_crumbLinks.insert(label, crumb.target);
+            label->setAcceptDrops(true);
+            m_pathLayout->addWidget(label);
+            auto *arrow = Locations::isCollection(crumb.target) ? nullptr : addArrow(crumb.target);
+            m_crumbParts.append({crumb, label, arrow});
             continue;
         }
 
         auto *link = new Aero::LinkLabel(crumb.label);
+        link->setTextFormat(Qt::PlainText);
         link->setColors(Aero::Palette::Text, Aero::Palette::CrumbHover);
         link->setUnderlineOnHover(true);
         const QUrl target = crumb.target;
+        // Every crumb is registered, local or not, so the Alt gesture,
+        // modifier clicks and drops find it; the drop handler itself
+        // still refuses the non-local targets.
+        m_crumbLinks.insert(link, target);
+        link->setAcceptDrops(true);
+        if (target.isLocalFile())
+            link->setToolTip(target.toLocalFile());
         connect(link, &Aero::LinkLabel::clicked, this,
                 [this, target] { navigateTo(target); });
         m_pathLayout->addWidget(link);
+        m_crumbParts.append({crumb, link, addArrow(target)});
     }
 
-    // Win7 ends the trail with one more arrow, which drops the folders
-    // inside the one on show
-    if (!crumbs.isEmpty())
-        addArrow(crumbs.last().target);
-
     m_pathLayout->addStretch();
+    fitCrumbTrail();
+}
+
+void MainWindow::fitCrumbTrail()
+{
+    if (m_crumbParts.isEmpty())
+        return;
+    // Leave the location icon and leading menu in place. Keep the longest
+    // contiguous suffix that fits, without shrinking each parent to a letter.
+    const int gap = m_pathLayout->spacing();
+    const auto margins = m_pathLayout->contentsMargins();
+    int room = m_pathLayout->parentWidget()->width() - margins.left() - margins.right()
+        - m_pathLayout->itemAt(0)->widget()->sizeHint().width()
+        - m_pathLayout->itemAt(1)->widget()->sizeHint().width() - 2 * gap;
+    for (int i = int(m_crumbParts.size()) - 1; i >= 0; --i) {
+        const auto &part = m_crumbParts.at(i);
+        const bool last = i == m_crumbParts.size() - 1;
+        if (part.arrow)
+            room -= part.arrow->sizeHint().width() + gap;
+        if (last)
+            part.label->setText(part.label->fontMetrics().elidedText(
+                part.crumb.label, Qt::ElideMiddle, qMax(0, room - 2)));
+        room -= part.label->sizeHint().width();
+        const bool show = last || room >= 0;
+        part.label->setVisible(show);
+        if (part.arrow)
+            part.arrow->setVisible(show);
+        room -= gap;
+    }
 }
 
 void MainWindow::showCrumbMenu(QLabel *arrow)
@@ -2068,7 +2561,24 @@ void MainWindow::showCrumbMenu(QLabel *arrow)
     QMenu menu(this);
 
     if (!parent.isValid()) {
+        // Parents hidden to make room for the current folder, nearest first.
+        for (auto it = m_crumbParts.crbegin(); it != m_crumbParts.crend(); ++it) {
+            if (!it->label->isHidden())
+                continue;
+            const auto target = it->crumb.target;
+            if (Locations::isComputer(target))
+                continue; // already in the places menu
+            QString label = it->crumb.label;
+            label.replace(QLatin1Char('&'), QStringLiteral("&&"));
+            menu.addAction(locationIcon(target), label, this, [this, target] { navigateTo(target); });
+        }
+        if (!menu.isEmpty())
+            menu.addSeparator();
         // The leading arrow lists the places
+        menu.addAction(locationIcon(Locations::home()), tr("Home"),
+                       this, [this] { navigateTo(Locations::home()); });
+        menu.addAction(locationIcon(Locations::gallery()), tr("Gallery"),
+                       this, [this] { navigateTo(Locations::gallery()); });
         menu.addAction(Aero::themeIcon({"computer", "computer-laptop"}), tr("Computer"),
                        this, [this] { navigateTo(Locations::computer()); });
         if (Settings::appMode() != Settings::AppMode::ExplorerOnly) {
@@ -2122,7 +2632,7 @@ void MainWindow::showCrumbMenu(QLabel *arrow)
         dir.setFilter(filters);
         dir.setSorting(QDir::Name | QDir::LocaleAware | QDir::IgnoreCase);
 
-        const QIcon folderIcon = Aero::themeIcon({"folder"});
+        const QIcon folderIcon = FolderIcons::folder();
         const QFileInfoList entries = dir.entryInfoList();
         const QString here = QDir::cleanPath(currentUrl().toLocalFile());
         int looked = 0;
@@ -2173,13 +2683,32 @@ QWidget *MainWindow::buildCommandBar()
     computerRow->setSpacing(3);
     computerRow->addWidget(commandButton(m_actSystemProperties, Qt::ToolButtonTextOnly));
     computerRow->addWidget(commandButton(m_actMapDrive, Qt::ToolButtonTextOnly));
+    computerRow->addWidget(commandButton(m_actOpenControlPanel, Qt::ToolButtonTextOnly));
     row->addWidget(m_computerCommands);
 
     m_fileCommands = new QWidget;
     auto *fileRow = new QHBoxLayout(m_fileCommands);
     fileRow->setContentsMargins(0, 0, 0, 0);
-    fileRow->setSpacing(1);
+    fileRow->setSpacing(3);
     row->addWidget(m_fileCommands);
+    m_revealButton = commandButton(m_actReveal, Qt::ToolButtonTextOnly);
+    row->addWidget(m_revealButton);
+
+    auto *shareButton = new Aero::MenuButton(tr("Share with"));
+    auto *shareMenu = new QMenu(shareButton);
+    shareButton->setMenu(shareMenu);
+    connect(shareMenu, &QMenu::aboutToShow, this, [this, shareMenu] {
+        clearHeaderMenu(*shareMenu);
+        const QList<KFileItem> items = selectedItems();
+        if (items.isEmpty())
+            return;
+        m_itemActions->setItemListProperties(KFileItemListProperties(KFileItemList(items)));
+        m_itemActions->addActionsTo(shareMenu);
+        if (shareMenu->isEmpty())
+            shareMenu->addAction(tr("No sharing services are installed."))->setEnabled(false);
+    });
+    fileRow->addWidget(shareButton);
+    m_shareButton = shareButton;
 
     auto *newButton = new Aero::MenuButton(tr("New"));
     newButton->setMenu(m_newFileMenu->menu());
@@ -2188,25 +2717,20 @@ QWidget *MainWindow::buildCommandBar()
         m_newFileMenu->checkUpToDate();
     });
     fileRow->addWidget(newButton);
-    fileRow->addSpacing(3);
     m_newButton = newButton;
+    fileRow->addWidget(commandButton(m_actNewFolder, Qt::ToolButtonTextOnly));
 
+    // File operations live in Organize, the context menu and their shortcuts.
     m_actCut->setIcon(Aero::themeIcon({"edit-cut"}));
     m_actCopy->setIcon(Aero::themeIcon({"edit-copy"}));
     m_actPaste->setIcon(Aero::themeIcon({"edit-paste"}));
     m_actRename->setIcon(Aero::themeIcon({"document-edit", "edit-rename"}));
-    m_actShare->setIcon(Aero::themeIcon({"document-share", "emblem-shared"}));
     m_actDelete->setIcon(Aero::themeIcon({"edit-delete", "user-trash"}));
-    for (QAction *action : {m_actCut, m_actCopy, m_actPaste, m_actRename,
-                            m_actShare, m_actDelete}) {
-        Aero::MenuButton *button = commandButton(action, Qt::ToolButtonIconOnly);
-        fileRow->addWidget(button);
-    }
 
     row->addStretch(1);
 
-    auto *sortButton = new Aero::MenuButton(tr("Sort"));
-    sortButton->setIcon(Aero::themeIcon({"view-sort-ascending", "view-sort"}));
+    auto *sortButton = new Aero::MenuButton(tr("Sort by"));
+    m_sortButton = sortButton;
     auto *sortMenu = new QMenu(sortButton);
     connect(sortMenu, &QMenu::aboutToShow, this, [this, sortMenu] {
         clearHeaderMenu(*sortMenu);
@@ -2220,7 +2744,11 @@ QWidget *MainWindow::buildCommandBar()
     sortButton->setMenu(sortMenu);
     row->addWidget(sortButton);
 
-    auto *viewButton = new Aero::MenuButton(tr("View"));
+    auto *viewButton = new Aero::MenuButton(tr("Change your view"));
+    m_viewButton = viewButton;
+    viewButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    viewButton->setAccessibleName(viewButton->text());
+    viewButton->setToolTip(viewButton->text());
     viewButton->setIcon(Aero::themeIcon({"view-list-details", "view-list-text"}));
     auto *viewMenu = new QMenu(viewButton);
     viewMenu->addActions(m_viewModeGroup->actions());
@@ -2236,11 +2764,18 @@ QWidget *MainWindow::buildCommandBar()
         buildContextualCommands(*organizeMenu);
         if (!organizeMenu->isEmpty())
             organizeMenu->addSeparator();
-        if (!isComputerView()) {
+        if (!isComputerView() && !isCollectionView()) {
             organizeMenu->addActions({m_actCut, m_actCopy, m_actPaste, m_actRename, m_actDelete});
             organizeMenu->addSeparator();
+        } else if (isCollectionView()) {
+            organizeMenu->addActions({m_actCopy, m_actCopyPath, m_actReveal});
+            organizeMenu->addSeparator();
         }
+        if (!isTrashView() && !selectedItems().isEmpty())
+            addTransferMenus(*organizeMenu, selectedUrls(), !isCollectionView());
         organizeMenu->addAction(m_actUndo);
+        if (m_actRedo)
+            organizeMenu->addAction(m_actRedo);
         organizeMenu->addAction(m_actSelectAll);
         organizeMenu->addAction(m_actInvertSelection);
         organizeMenu->addSeparator();
@@ -2269,8 +2804,10 @@ QWidget *MainWindow::buildCommandBar()
     separator->setFrameShadow(QFrame::Sunken);
     separator->setFixedHeight(17);
     row->addWidget(separator);
-    m_actDetailsPane->setIcon(Aero::themeIcon({"sidebar-show", "view-right-new", "view-list-details"}));
-    row->addWidget(commandButton(m_actDetailsPane, Qt::ToolButtonTextBesideIcon));
+    m_actPreviewPane->setIcon(Aero::themeIcon({"view-preview", "view-right-new", "sidebar-show"}));
+    m_actPreviewPane->setToolTip(tr("Show or hide the preview pane (Alt+P)"));
+    row->addWidget(commandButton(m_actPreviewPane, Qt::ToolButtonIconOnly));
+    row->addWidget(commandButton(help, Qt::ToolButtonIconOnly));
     return bar;
 }
 
@@ -2296,13 +2833,7 @@ void MainWindow::buildContextualCommands(QMenu &menu)
         menu.addAction(m_actMapDrive);
         menu.addAction(m_actConnectDrives);
 
-        menu.addAction(tr("Open Control Panel"), this, [this] {
-            if (Settings::appMode() == Settings::AppMode::ExplorerOnly) {
-                openSystemApplication({QStringLiteral("systemsettings")});
-                return;
-            }
-            navigateTo(Locations::controlPanel());
-        });
+        menu.addAction(m_actOpenControlPanel);
         return;
     }
 
@@ -2524,12 +3055,20 @@ QWidget *MainWindow::buildBody()
     connect(m_fileView, &FileView::middleClicked, this,
             [this](const QModelIndex &index, Qt::KeyboardModifiers modifiers) {
         const KFileItem item = m_model->itemForIndex(index);
-        if (!item.isNull())
+        if (item.isNull())
+            return;
+        // Folders and archives open in a new tab; a file opens in its
+        // default program, as a middle click does in Explorer and Windows 11.
+        if (item.isDir() || Archives::urlFor(item).isValid())
             openInNewTabs({item}, modifiers.testFlag(Qt::ShiftModifier));
+        else
+            FileOps::openItem(item, this);
     });
     connect(m_fileView, &FileView::contextMenuRequested,
             this, &MainWindow::showContextMenu);
     connect(m_fileView, &FileView::selectionChanged, this, [this] {
+        if (isCollectionView())
+            return;
         invalidateSelection();
         updateDetailsPane();
         updateActionStates();
@@ -2640,8 +3179,255 @@ QWidget *MainWindow::buildBody()
     return m_splitter;
 }
 
+bool MainWindow::handleItemMouse(QObject *watched, QMouseEvent *mouse)
+{
+    const bool left = mouse->button() == Qt::LeftButton;
+    const bool middle = mouse->button() == Qt::MiddleButton;
+    if (mouse->type() == QEvent::MouseButtonRelease) {
+        if (!left)
+            return false;
+        // A release anywhere else, or an old one, ends the matching: the
+        // slot never survives into an unrelated click.
+        const bool matches = m_skipItemRelease.data() == watched
+            && QDateTime::currentMSecsSinceEpoch() - m_skipItemReleaseAt < 30000;
+        m_skipItemRelease.clear();
+        if (!matches)
+            return false;
+        return true;
+    }
+
+    // A press on some other widget abandons any release still owed.
+    if (left && m_skipItemRelease.data() && m_skipItemRelease.data() != watched)
+        m_skipItemRelease.clear();
+
+    const bool twice = mouse->type() == QEvent::MouseButtonDblClick;
+    // Alt is a flag, not an exact match: Alt+Shift, Alt+Ctrl and AltGr all
+    // mean Properties, as they do in Explorer.
+    const bool properties = left && mouse->modifiers().testFlag(Qt::AltModifier);
+    const bool separate = left && twice && !properties
+        && mouse->modifiers().testFlag(Qt::ShiftModifier);
+    if (left && m_skipItemRelease.data() == watched)
+        m_skipItemRelease.clear();
+    auto *widget = qobject_cast<QWidget *>(watched);
+    if (!widget || widget->window() != this)
+        return false;
+
+    const auto skipRelease = [this, widget] {
+        m_skipItemRelease = widget;
+        m_skipItemReleaseAt = QDateTime::currentMSecsSinceEpoch();
+    };
+
+    // Consume both halves of an Alt click. A single-click opener would
+    // otherwise navigate away before the double-click reached this window.
+    // The chevrons and the address bar's empty ground report on the folder
+    // to their left or the current folder, as the crumbs do.
+    const QUrl parent = m_crumbLinks.value(watched);
+    const QUrl arrowParent = m_crumbArrows.value(watched);
+    const bool onArrow = m_crumbArrows.contains(watched);
+    const bool inPathBox = m_pathBox && (widget == m_pathBox
+                                         || m_pathBox->isAncestorOf(widget));
+    if (properties && (parent.isValid() || onArrow || inPathBox)) {
+        skipRelease();
+        if (twice) {
+            const QUrl target = parent.isValid() ? parent
+                                : onArrow ? arrowParent : currentUrl();
+            if (Locations::isComputer(target))
+                m_actSystemProperties->trigger();
+            else if (const auto item = propertiesItemFor(target))
+                FileOps::showProperties({*item}, this);
+        }
+        return true;
+    }
+
+    // Ctrl+click a crumb opens it in a new tab, Shift+click in a new
+    // window, taken here so the crumb's own click signal never also
+    // navigates in this tab. Both halves are consumed: the press is
+    // dropped and the release is swallowed by the slot.
+    if (!properties && left && parent.isValid()
+        && mouse->type() == QEvent::MouseButtonPress) {
+        const bool ctrl = mouse->modifiers().testFlag(Qt::ControlModifier);
+        const bool shift = mouse->modifiers().testFlag(Qt::ShiftModifier);
+        if (ctrl != shift) {
+            skipRelease();
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            if (!(parent == m_lastCrumbTarget && now - m_lastCrumbAt < 400)) {
+                if (ctrl)
+                    openInNewTab(parent, true);
+                else
+                    openNewWindow(parent);
+                m_lastCrumbTarget = parent;
+                m_lastCrumbAt = now;
+            }
+            return true;
+        }
+    }
+    if (separate && parent.isValid()) {
+        // Shift+double-click a crumb: one new window, the first click's
+        // having been taken above already.
+        skipRelease();
+        return true;
+    }
+    if (!properties && !separate && !(middle && !twice))
+        return false;
+
+    auto *view = qobject_cast<QAbstractItemView *>(widget->parentWidget());
+    if (!view || view->viewport() != widget)
+        return false;
+    const bool drive = m_computerView->isAncestorOf(view);
+    const bool collection = m_collection && m_collection->isAncestorOf(view);
+    const bool files = view == m_fileView->currentView();
+    if ((!drive && !collection && !files) || (files && middle))
+        return false; // FileView already handles middle-clicks, including groups.
+    const auto hit = view->indexAt(mouse->position().toPoint()).siblingAtColumn(0);
+    if (!hit.isValid() || !(hit.flags() & Qt::ItemIsSelectable)) {
+        // An Alt press on a group heading or on empty ground is consumed
+        // rather than falling through to expand the heading or clear the
+        // selection with a rubber band.
+        if (properties) {
+            skipRelease();
+            return true;
+        }
+        return false;
+    }
+    const QUrl url = drive ? hit.data(ComputerModel::UrlRole).toUrl()
+                           : collection ? hit.data(Qt::UserRole).toUrl() : QUrl();
+    if (!files && !url.isValid())
+        return false;
+    if (middle) {
+        const bool activate = mouse->modifiers().testFlag(Qt::ShiftModifier);
+        if (drive)
+            openInNewTab(url, activate);
+        else {
+            const KFileItem item(url);
+            // A middle-clicked file opens in its default program, as in
+            // Explorer; folders and archives open in a new tab instead.
+            if (item.isDir() || Archives::urlFor(item).isValid())
+                openInNewTabs({item}, activate);
+            else
+                FileOps::openItem(item, this);
+        }
+        return true;
+    }
+    if (separate) {
+        const KFileItem item = files ? m_fileView->itemAtViewIndex(hit) : KFileItem(url);
+        if (!drive && !item.isDir() && !Archives::urlFor(item).isValid())
+            return false;
+        skipRelease();
+        if (drive)
+            openNewWindow(url);
+        else
+            openInNewWindow({item});
+        return true;
+    }
+
+    skipRelease();
+    auto *selection = view->selectionModel();
+    if (!selection->isSelected(hit)) {
+        QItemSelectionModel::SelectionFlags flags = QItemSelectionModel::ClearAndSelect;
+        if (view->selectionBehavior() == QAbstractItemView::SelectRows)
+            flags |= QItemSelectionModel::Rows;
+        selection->setCurrentIndex(hit, flags);
+    }
+    if (twice)
+        FileOps::showProperties(drive ? QList<KFileItem>{KFileItem(url)} : selectedItems(), this);
+    return true;
+}
+
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
+    // Alt on its own enters the classic menu. Mouse gestures and shortcuts
+    // using Alt must not open it on release.
+    if (m_altPressedAlone && (event->type() == QEvent::MouseButtonPress
+        || event->type() == QEvent::Shortcut || event->type() == QEvent::WindowDeactivate))
+        m_altPressedAlone = false;
+    if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease
+        || event->type() == QEvent::ShortcutOverride) {
+        auto *key = static_cast<QKeyEvent *>(event);
+        auto *focus = qApp->focusWidget();
+        if (key->key() != Qt::Key_Alt)
+            m_altPressedAlone = false;
+        if (focus && watched == focus && focus->window() == this && !QApplication::activePopupWidget()) {
+            if (key->key() == Qt::Key_Alt && !key->isAutoRepeat()) {
+                if (event->type() == QEvent::KeyPress)
+                    m_altPressedAlone = menuBar()->isHidden()
+                        && !(key->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier | Qt::MetaModifier));
+                if (event->type() == QEvent::KeyRelease && m_altPressedAlone) {
+                    m_altPressedAlone = false;
+                    activateClassicMenu();
+                    return true;
+                }
+            }
+            if (event->type() == QEvent::KeyPress && handleListKey(focus, key))
+                return true;
+            if (event->type() == QEvent::KeyPress && handleNavKey(focus, key))
+                return true;
+            if (event->type() == QEvent::KeyPress && handleZoomKey(focus, key))
+                return true;
+            // In a text field the undo chords undo the text, not the last
+            // file operation: Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z alike, on
+            // the override so no window shortcut fires underneath.
+            if (auto *editor = qobject_cast<QLineEdit *>(focus)) {
+                const auto mods = key->modifiers() & ~Qt::KeypadModifier;
+                const bool undoChord = key->key() == Qt::Key_Z
+                    && mods == Qt::ControlModifier;
+                const bool redoChord = (key->key() == Qt::Key_Y
+                                        && mods == Qt::ControlModifier)
+                    || (key->key() == Qt::Key_Z
+                        && mods == (Qt::ControlModifier | Qt::ShiftModifier));
+                if (undoChord || redoChord) {
+                    if (event->type() == QEvent::ShortcutOverride)
+                        event->accept();
+                    if (event->type() == QEvent::KeyPress) {
+                        if (undoChord)
+                            editor->undo();
+                        else
+                            editor->redo();
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    if (m_temporaryMenuBar && watched == menuBar() && event->type() == QEvent::FocusOut) {
+        QTimer::singleShot(0, this, [this] {
+            if (m_temporaryMenuBar && !menuBar()->hasFocus() && !QApplication::activePopupWidget()) {
+                m_temporaryMenuBar = false;
+                if (!Settings::alwaysShowMenus())
+                    menuBar()->hide();
+            }
+        });
+    }
+    if ((event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick
+         || event->type() == QEvent::MouseButtonRelease)
+        && handleItemMouse(watched, static_cast<QMouseEvent *>(event)))
+        return true;
+
+    // A local ancestor in the address bar is a drop target just like its
+    // folder in the navigation pane. KIO chooses the action and handles undo.
+    if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove
+        || event->type() == QEvent::Drop) {
+        const auto target = m_crumbLinks.value(watched);
+        if (target.isLocalFile()) {
+            auto *drop = static_cast<QDropEvent *>(event);
+            if (!drop->mimeData()->hasUrls()) {
+                drop->ignore();
+                return true;
+            }
+            if (event->type() == QEvent::Drop)
+                handleDrop(drop, target);
+            drop->acceptProposedAction();
+            return true;
+        }
+    }
+    if (event->type() == QEvent::MouseButtonPress && m_crumbLinks.contains(watched)) {
+        const auto *mouse = static_cast<QMouseEvent *>(event);
+        if (mouse->button() == Qt::MiddleButton) {
+            openInNewTab(m_crumbLinks.value(watched),
+                         mouse->modifiers().testFlag(Qt::ShiftModifier));
+            return true;
+        }
+    }
+
     // Esc during a tab drag is the cancel the drag itself cannot tell
     // apart from a drop on the desktop: remember it here, where every
     // key press passes, and tearOffTab puts the tab back for it
@@ -2752,13 +3538,25 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
         return true;
     }
 
+    if (event->type() == QEvent::Resize && m_pathLayout && watched == m_pathLayout->parentWidget())
+        fitCrumbTrail();
     // Not in the box's layout, so it has to be resized with it by hand
     if (watched == m_pathBox && event->type() == QEvent::Resize)
         layoutPathProgress();
 
+    if (watched == m_searchBox && event->type() == QEvent::KeyPress
+        && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape) {
+        clearSearch();
+        return true;
+    }
     if (m_pathEdit && watched == m_pathEdit) {
         if (event->type() == QEvent::KeyPress) {
             auto *key = static_cast<QKeyEvent *>(event);
+            if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter)
+                && key->modifiers().testFlag(Qt::ControlModifier)) {
+                submitAddress(true);
+                return true;
+            }
             if (key->key() == Qt::Key_Escape) {
                 endPathEdit();
                 return true;
@@ -2786,6 +3584,78 @@ bool MainWindow::isComputerView() const
     return m_stack && m_stack->currentWidget() == m_computerView;
 }
 
+bool MainWindow::isCollectionView() const
+{
+    return m_collection && m_stack->currentWidget() == m_collection;
+}
+
+void MainWindow::ensureCollectionView()
+{
+    if (m_collection)
+        return;
+    m_collection = new CollectionView;
+    m_stack->addWidget(m_collection);
+    m_collection->addActions({m_actSelectAll, m_actCopy, m_actCopyPath, m_actProperties});
+    if (m_actRedo)
+        m_collection->addAction(m_actRedo);
+    connect(m_collection, &CollectionView::activated, this, [this](const QUrl &url) {
+        openItems({KFileItem(url)});
+    });
+    connect(m_collection, &CollectionView::selectionChanged, this, [this] {
+        if (!isCollectionView())
+            return;
+        invalidateSelection();
+        updateDetailsPane();
+        updateActionStates();
+        if (m_previewPane->isVisible())
+            m_previewPane->setItems(selectedItems());
+    });
+    connect(m_collection, &CollectionView::menuRequested, this, [this](const QPoint &pos) {
+        QMenu menu(this);
+        const auto items = selectedItems();
+        if (items.isEmpty())
+            menu.addAction(m_actRefresh);
+        else
+            buildItemContextMenu(menu, items);
+        menu.exec(pos);
+    });
+    connect(m_collection, &CollectionView::foldersChanged, this, [] {
+        refreshCollections(Locations::gallery());
+    });
+    connect(m_places, &NavigationPane::quickAccessChanged, this, [this] {
+        if (currentUrl() == Locations::home() && isCollectionView())
+            reloadCollection();
+    }, Qt::QueuedConnection);
+}
+
+void MainWindow::reloadCollection()
+{
+    const auto position = currentPosition();
+    invalidateSelection();
+    m_collection->showLocation(currentUrl(), m_places->quickAccessFolders());
+    m_collection->restorePosition(position);
+    updateDetailsPane();
+    updateActionStates();
+}
+
+void MainWindow::refreshCollections(const QUrl &location)
+{
+    for (MainWindow *window : std::as_const(g_windows)) {
+        if (window->isCollectionView() && window->currentUrl() == location)
+            window->reloadCollection();
+    }
+}
+
+void MainWindow::noteFile(const QUrl &url)
+{
+    if (!url.isLocalFile() || !Settings::rememberFiles())
+        return;
+    Settings::rememberFile(url);
+    // A click in Home can reorder Recent files. Wait until the view has
+    // finished handling the event before replacing its rows.
+    QTimer::singleShot(0, qApp, [] { refreshCollections(Locations::home()); });
+}
+
 bool MainWindow::isControlPanelView() const
 {
     return m_stack && m_stack->currentWidget() == m_controlPanelView;
@@ -2799,6 +3669,8 @@ bool MainWindow::isTrashView() const
 QUrl MainWindow::operationFolder() const
 {
     const QUrl current = currentUrl();
+    if (Locations::isCollection(current))
+        return {};
     // Nothing can be created in a search result, so those commands act on the
     // folder that was searched
     if (Locations::isSearch(current))
@@ -2809,13 +3681,31 @@ QUrl MainWindow::operationFolder() const
 void MainWindow::showLocation(const QUrl &url)
 {
     invalidateSelection();
+    m_pendingScroll = -1;
+    m_pendingSelection.clear();
+    m_pendingRename = false;
 
     // Back, Forward and the rest show a location without a redirect, which
     // takes the last one's notice away with it
     m_modeRedirected = m_pendingModeRedirect;
     m_pendingModeRedirect = false;
 
-    if (Locations::isComputer(url)) {
+    if (isCollectionView() && !Locations::isCollection(url)) {
+        const QSignalBlocker blocker(m_collection);
+        m_collection->leave();
+        if (m_previewPane->isVisible())
+            m_previewPane->setItems({});
+    }
+    if (Locations::isCollection(url)) {
+        m_loading = false;
+        m_loadingTimer->stop();
+        stopPathProgress();
+        ensureCollectionView();
+        m_stack->setCurrentWidget(m_collection);
+        m_collection->showLocation(url, m_places->quickAccessFolders());
+        if (m_previewPane->isVisible())
+            m_previewPane->setItems({});
+    } else if (Locations::isComputer(url)) {
         // Never handed to KIO, there being no worker, and this page is built
         // in process and always ready so a pending placeholder is cancelled
         m_loading = false;
@@ -2853,22 +3743,23 @@ void MainWindow::showLocation(const QUrl &url)
 
     // A stale filter would narrow the new folder with no visible cause, and
     // search results keep their term, that being what produced them
-    if (Locations::isSearch(url)) {
+    const bool search = Locations::isSearch(url);
+    {
         QSignalBlocker blocker(m_searchBox);
-        m_searchBox->setText(Locations::searchTerm(url));
-        m_model->setNameFilter(QString());
-        // Back/Forward land here without navigateToSearch having run, so the
-        // filters this search was made with are restated from its own text
-        applySearchFilters(SearchQueryParser::parse(Locations::searchTerm(url)),
-                           Locations::searchFolder(url),
-                           Locations::isBalooSearch(url));
+        const QString text = search ? Locations::searchTerm(url) : QString();
+        if (m_searchBox->text() != text)
+            m_searchBox->setText(text);
+        updateSearchFont();
+    }
+    if (search) {
+        applySearchFilters(SearchQueryParser::parse(m_searchBox->text()), url, false);
     } else {
-        m_model->setItemFilter({});
-        m_searchBox->clear();
+        m_model->setFilter({});
     }
     // Neither has a folder to search
     m_searchBox->setEnabled(!Locations::isComputer(url)
                             && !Locations::isControlPanel(url));
+    restorePosition();
 
     updateWindowTitle();
     updateTabLabel(m_currentTab);
@@ -2917,28 +3808,92 @@ void MainWindow::showModeNotice()
 
 void MainWindow::goBack()
 {
-    if (m_historyIndex <= 0)
-        return;
-    navSound()->play();
-    --m_historyIndex;
-    showLocation(m_history.at(m_historyIndex));
-    updateNavButtons();
+    visitHistory(m_historyIndex - 1);
 }
 
 void MainWindow::goForward()
 {
-    if (m_historyIndex >= m_history.size() - 1)
+    visitHistory(m_historyIndex + 1);
+}
+
+void MainWindow::visitHistory(int index)
+{
+    if (index < 0 || index >= m_history.size() || index == m_historyIndex)
         return;
+    savePosition();
     navSound()->play();
-    ++m_historyIndex;
+    m_historyIndex = index;
     showLocation(m_history.at(m_historyIndex));
     updateNavButtons();
+}
+
+ViewPosition MainWindow::currentPosition() const
+{
+    ViewPosition position;
+    if (isCollectionView()) {
+        position = m_collection->position();
+    } else if (!isComputerView() && !isControlPanelView()) {
+        position.selection = m_loading && !m_pendingSelection.isEmpty()
+            ? m_pendingSelection : selectedUrls();
+        position.scroll = m_pendingScroll >= 0 ? m_pendingScroll : m_fileView->scrollPosition();
+        position.sortColumn = m_model->sortColumn();
+        position.sortOrder = int(m_model->sortOrder());
+        position.groupColumn = m_fileView->groupColumn();
+        position.headerState = m_fileView->headerState();
+    }
+    position.filter = m_searchBox->text();
+    return position;
+}
+
+void MainWindow::savePosition()
+{
+    if (m_historyIndex < 0 || isControlPanelView() || isComputerView())
+        return;
+    // Keep a bounded working set even when browsing through many large folders.
+    m_positions.insert(m_historyIndex, currentPosition());
+    if (m_positions.size() > kMaxRecentEntries) {
+        const int first = m_positions.firstKey(), last = m_positions.lastKey();
+        m_positions.remove(m_historyIndex - first > last - m_historyIndex ? first : last);
+    }
+}
+
+void MainWindow::restorePosition()
+{
+    if (!m_positions.contains(m_historyIndex))
+        return;
+    const ViewPosition position = m_positions.take(m_historyIndex);
+    if (isCollectionView()) {
+        const QSignalBlocker blocker(m_searchBox);
+        m_searchBox->setText(position.filter);
+        updateSearchFont();
+        m_collection->restorePosition(position);
+        return;
+    }
+    if (isComputerView() || isControlPanelView())
+        return;
+    // The folder's own view first, so the selection lands under the sort
+    // and grouping it was taken with
+    if (!position.headerState.isEmpty())
+        m_fileView->setHeaderState(position.headerState);
+    if (position.groupColumn != -2)
+        m_fileView->setGroupColumn(position.groupColumn);
+    if (position.sortColumn >= 0 && position.sortOrder >= 0)
+        m_fileView->sortBy(position.sortColumn,
+                           position.sortOrder == int(Qt::DescendingOrder)
+                               ? Qt::DescendingOrder : Qt::AscendingOrder);
+    m_searchBox->setText(position.filter);
+    if (!position.selection.isEmpty())
+        selectOnArrival(position.selection);
+    if (m_loading)
+        m_pendingScroll = position.scroll;
+    else if (position.scroll >= 0)
+        m_fileView->setScrollPosition(position.scroll);
 }
 
 void MainWindow::goUp()
 {
     const QUrl current = currentUrl();
-    if (Locations::isComputer(current))
+    if (Locations::isComputer(current) || Locations::isCollection(current))
         return;   // Computer is the top of the tree, with nowhere above it
 
     // The page above, the way the crumbs read, and the home page has nothing
@@ -2970,6 +3925,7 @@ void MainWindow::goUp()
             && QDir::cleanPath(current.path())
                    == QDir::cleanPath(archiveFile.path())) {
             navigateTo(KIO::upUrl(archiveFile));
+            selectOnArrival({archiveFile});
             return;
         }
     }
@@ -2983,8 +3939,11 @@ void MainWindow::goUp()
     }
 
     const QUrl parent = KIO::upUrl(current);
-    if (parent.isValid() && !parent.matches(current, QUrl::StripTrailingSlash))
+    if (parent.isValid() && !parent.matches(current, QUrl::StripTrailingSlash)) {
         navigateTo(parent);
+        if (current.isLocalFile() && currentUrl().matches(parent, QUrl::StripTrailingSlash))
+            selectOnArrival({current.adjusted(QUrl::StripTrailingSlash)});
+    }
 }
 
 void MainWindow::refresh()
@@ -2996,6 +3955,11 @@ void MainWindow::refresh()
         return;
     }
 
+    if (isCollectionView()) {
+        m_places->refresh();
+        reloadCollection();
+        return;
+    }
     if (isComputerView())
         m_computerModel->refresh();
     else
@@ -3008,9 +3972,12 @@ void MainWindow::pushHistory(const QUrl &url)
     // Navigating to the current location again must not grow the history
     if (m_historyIndex >= 0 && m_history.at(m_historyIndex) == url)
         return;
+    savePosition();
     // Drop any forward entries before branching to a new location
-    while (m_history.size() > m_historyIndex + 1)
+    while (m_history.size() > m_historyIndex + 1) {
+        m_positions.remove(m_history.size() - 1);
         m_history.removeLast();
+    }
     m_history.append(url);
     m_historyIndex = m_history.size() - 1;
     updateNavButtons();
@@ -3026,11 +3993,17 @@ void MainWindow::updateNavButtons()
 
 void MainWindow::updateWindowTitle()
 {
-    // The last crumb, so the title agrees with the address bar
+    // The last crumb, so the title agrees with the address bar, or the
+    // whole path where Folder Options asks for it
     const QList<Crumb> crumbs = crumbsFor(currentUrl());
     QString label = tr("Computer");
     if (!crumbs.isEmpty())
         label = crumbs.last().label;
+    const QUrl here = currentUrl();
+    if (Settings::fullPathInTitle() && here.isLocalFile())
+        label = displayPath(here);
+    else if (Settings::fullPathInTitle() && here.scheme() == QLatin1String("admin"))
+        label = displayPath(here);
     setWindowTitle(label);
 
     // Win7's search box names the folder it will search, and on every Control
@@ -3041,24 +4014,58 @@ void MainWindow::updateWindowTitle()
         m_searchBox->setPlaceholderText(tr("Search %1").arg(label));
 }
 
-void MainWindow::applySearchFilters(const SearchQuery &query, const QUrl &folder,
-                                    bool balooScope)
+void MainWindow::updateSearchFont()
 {
-    if (!query.hasFilters() && !balooScope) {
-        m_model->setItemFilter({});
+    QFont font = m_searchBox->font();
+    const bool placeholder = m_searchBox->text().isEmpty();
+    m_searchIcon->setVisible(placeholder);
+    m_clearSearch->setVisible(!placeholder);
+    if (font.italic() != placeholder) {
+        font.setItalic(placeholder);
+        m_searchBox->setFont(font);
+    }
+}
+
+void MainWindow::clearSearch()
+{
+    if (Locations::isSearch(currentUrl())) {
+        const QUrl folder = Locations::searchFolder(currentUrl());
+        if (m_historyIndex > 0 && m_history.at(m_historyIndex - 1).matches(
+                folder, QUrl::StripTrailingSlash))
+            goBack();
+        else
+            navigateTo(folder);
+    }
+    m_searchBox->clear();
+    if (isCollectionView())
+        m_collection->setFocus(Qt::ShortcutFocusReason);
+    else if (!isComputerView() && !isControlPanelView())
+        m_fileView->focusView();
+}
+
+void MainWindow::applySearchFilters(const SearchQuery &query, const QUrl &location,
+                                    bool matchName)
+{
+    const QString name = matchName ? query.term : QString();
+    const QUrl folder = Locations::isBalooSearch(location)
+        ? Locations::searchFolder(location) : QUrl();
+    const QString folderPath = folder.isLocalFile()
+        ? QDir::cleanPath(folder.toLocalFile()) : QString();
+    const QString prefix = folderPath.isEmpty() || folderPath == QLatin1String("/")
+        ? QString() : folderPath + QLatin1Char('/');
+    if (!query.hasFilters() && prefix.isEmpty()) {
+        m_model->setFilter(name);
         return;
     }
 
-    const QString folderPath = folder.isLocalFile()
-        ? QDir::cleanPath(folder.toLocalFile())
-        : QString();
-    m_model->setItemFilter([query, folderPath, balooScope](const KFileItem &item) {
-        if (balooScope && !folderPath.isEmpty() && folderPath != QLatin1String("/")) {
+    const QDate today = query.modifiedDays >= 0 ? QDate::currentDate() : QDate();
+    m_model->setFilter(name, [query, folderPath, prefix, today](const KFileItem &item) {
+        if (!prefix.isEmpty()) {
             const QString path = QDir::cleanPath(item.url().toLocalFile());
-            if (path != folderPath && !path.startsWith(folderPath + QLatin1Char('/')))
+            if (path != folderPath && !path.startsWith(prefix))
                 return false;
         }
-        return query.matches(item);
+        return query.matches(item, today);
     });
 }
 
@@ -3092,7 +4099,12 @@ void MainWindow::navigateToSearch(const QString &originalText, const QUrl &folde
         : Locations::search(folder,
                             query.term.isEmpty() ? QStringLiteral(".") : query.term,
                             contents, originalText);
-    applySearchFilters(query, folder, useBaloo);
+    if (target.matches(currentUrl(), QUrl::StripTrailingSlash)) {
+        applySearchFilters(query, target, false);
+        updateDetailsPane();
+        updateListMessage();
+        return;
+    }
     navigateTo(target);
 }
 
@@ -3114,7 +4126,7 @@ void MainWindow::openNewWindow(const QUrl &url)
 {
     QUrl target = url;
     if (!target.isValid())
-        target = Locations::computer();
+        target = startLocation();
 
     // The delete on close flag set in the constructor owns this
     auto *window = new MainWindow(target);
@@ -3125,7 +4137,7 @@ QUrl MainWindow::startLocation()
 {
     if (Settings::appMode() == Settings::AppMode::ControlPanelOnly)
         return Locations::controlPanel();
-    return Locations::computer();
+    return Settings::openOnHome() ? Locations::home() : Locations::computer();
 }
 
 QUrl MainWindow::tabUrl(int index) const
@@ -3156,10 +4168,9 @@ MainWindow::TabState MainWindow::currentTabState() const
     TabState state;
     state.history = m_history;
     state.historyIndex = m_historyIndex;
-    if (!isComputerView() && !isControlPanelView()) {
-        state.selection = selectedUrls();
-        state.scroll = m_fileView->scrollPosition();
-    }
+    state.positions = m_positions;
+    if (!isComputerView() && !isControlPanelView())
+        state.positions.insert(m_historyIndex, currentPosition());
     return state;
 }
 
@@ -3180,15 +4191,8 @@ void MainWindow::restoreTab(const TabState &state)
     m_historyIndex = qBound(0, m_historyIndex, int(m_history.size()) - 1);
     updateNavButtons();
 
-    m_pendingScroll = state.scroll;
+    m_positions = state.positions;
     showLocation(currentUrl());
-    if (!state.selection.isEmpty())
-        selectOnArrival(state.selection);
-    // A folder still in the lister's cache is listed before this returns
-    if (!m_loading && m_pendingScroll >= 0) {
-        m_fileView->setScrollPosition(m_pendingScroll);
-        m_pendingScroll = -1;
-    }
 }
 
 void MainWindow::switchToTab(int index)
@@ -3309,6 +4313,16 @@ void MainWindow::closeOtherTabs(int index)
     }
 }
 
+void MainWindow::closeTabsToLeft(int index)
+{
+    if (index <= 0 || index >= m_tabs.size())
+        return;
+    if (m_currentTab < index)
+        switchToTab(index);
+    for (int i = index - 1; i >= 0; --i)
+        closeTab(i);
+}
+
 void MainWindow::closeTabsToRight(int index)
 {
     if (index < 0 || index >= m_tabs.size())
@@ -3321,11 +4335,52 @@ void MainWindow::closeTabsToRight(int index)
 
 void MainWindow::reopenClosedTab()
 {
-    if (m_closedTabs.isEmpty())
+    reopenClosedTabAt(int(m_closedTabs.size()) - 1);
+}
+
+void MainWindow::reopenClosedTabAt(int index)
+{
+    if (index < 0 || index >= m_closedTabs.size())
         return;
-    const TabState state = m_closedTabs.takeLast();
+    const TabState state = m_closedTabs.takeAt(index);
     insertTab(m_tabs.size(), state, true);
-    m_actReopenTab->setEnabled(!m_closedTabs.isEmpty());
+}
+
+void MainWindow::addClosedTabsMenu(QMenu *parentMenu)
+{
+    QMenu *recent = parentMenu->addMenu(tr("Recently closed tabs"));
+    recent->setToolTipsVisible(true);
+    recent->setEnabled(m_actReopenTab->isEnabled());
+    connect(m_actReopenTab, &QAction::enabledChanged, recent, &QWidget::setEnabled);
+    connect(recent, &QMenu::aboutToShow, recent, [this, recent] {
+        recent->clear();
+        for (int i = int(m_closedTabs.size()) - 1; i >= 0; --i) {
+            const TabState &state = m_closedTabs.at(i);
+            const QUrl url = state.history.value(state.historyIndex);
+            QString title = displayPath(url);
+            if (Locations::isSearch(url)) {
+                title = tr("Search for %1 in %2").arg(Locations::searchTerm(url),
+                                                     displayPath(Locations::searchFolder(url)));
+            } else if (Locations::isComputer(url) || Locations::isCollection(url)
+                       || Locations::isControlPanel(url)) {
+                const QList<Crumb> crumbs = crumbsFor(url);
+                if (!crumbs.isEmpty())
+                    title = crumbs.last().label;
+            }
+            const QString filter = state.positions.value(state.historyIndex).filter;
+            if (!filter.isEmpty())
+                title = tr("%1 (filter: %2)").arg(title, filter);
+            QString label = recent->fontMetrics().elidedText(title.simplified(), Qt::ElideMiddle, 460);
+            label.replace(QLatin1Char('&'), QStringLiteral("&&"));
+            QAction *action = recent->addAction(label, this, [this, i] { reopenClosedTabAt(i); });
+            action->setToolTip(QStringLiteral("<qt>%1</qt>").arg(title.toHtmlEscaped()));
+        }
+        recent->addSeparator();
+        recent->addAction(tr("Clear closed tabs"), this, [this] {
+            m_closedTabs.clear();
+            m_actReopenTab->setEnabled(false);
+        });
+    });
 }
 
 void MainWindow::duplicateTab(int index)
@@ -3363,9 +4418,8 @@ MainWindow *MainWindow::windowFromState(const TabState &state)
     window->m_history = state.history;
     window->m_historyIndex = qBound(0, state.historyIndex, int(state.history.size()) - 1);
     window->updateNavButtons();
-    if (!state.selection.isEmpty())
-        window->selectOnArrival(state.selection);
-    window->m_pendingScroll = state.scroll;
+    window->m_positions = state.positions;
+    window->restorePosition();
     return window;
 }
 
@@ -3640,7 +4694,7 @@ void MainWindow::tearOffTab(int index, const QPoint &grab)
     {
         QDataStream stream(&tab, QIODevice::WriteOnly);
         stream << qint64(QCoreApplication::applicationPid()) << quintptr(this) << label
-               << state.history << state.historyIndex << state.selection << state.scroll;
+               << state.history << state.historyIndex << state.positions;
     }
     data->setData(TabStrip::tabMimeType(), tab);
 
@@ -3850,9 +4904,6 @@ void MainWindow::placeWindowAtDrop(MainWindow *window, const QPoint &dropPos,
         return;
     }
     kwin.callWithArgumentList(QDBus::Block, QStringLiteral("start"), {});
-    qWarning() << "drop-place: loaded, client target" << clientPos
-               << "drop" << dropPos << "grab" << grab
-               << "caption" << window->windowTitle();
     QTimer::singleShot(900, [filePath, pluginName] {
         QDBusInterface kwin(QStringLiteral("org.kde.KWin"),
                             QStringLiteral("/Scripting"),
@@ -3983,7 +5034,7 @@ bool MainWindow::stateFromTabDrag(const QMimeData *data, TabState *state)
     quintptr address = 0;
     QString label;
     stream >> pid >> address >> label >> state->history >> state->historyIndex
-        >> state->selection >> state->scroll;
+        >> state->positions;
     if (stream.status() != QDataStream::Ok
         || pid != QCoreApplication::applicationPid() || state->history.isEmpty())
         return false;
@@ -4073,7 +5124,10 @@ void MainWindow::showTabContextMenu(int index, const QPoint &globalPos)
     menu.addAction(m_actNewTab);
     if (index >= 0) {
         menu.addSeparator();
-        menu.addAction(tr("Duplicate tab"), this, [this, index] { duplicateTab(index); });
+        menu.addAction(tr("Duplicate tab") + QLatin1Char('\t')
+                           + QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_K).toString(QKeySequence::NativeText),
+                       this, [this, index] { duplicateTab(index); });
+        addPathActions(menu, tabUrl(index));
         QAction *move = menu.addAction(tr("Move tab to new window"), this,
                                        [this, index] { moveTabToNewWindow(index); });
         move->setEnabled(m_tabs.size() > 1);
@@ -4091,6 +5145,9 @@ void MainWindow::showTabContextMenu(int index, const QPoint &globalPos)
         QAction *others = menu.addAction(tr("Close other tabs"), this,
                                          [this, index] { closeOtherTabs(index); });
         others->setEnabled(m_tabs.size() > 1);
+        QAction *left = menu.addAction(tr("Close tabs to the left"), this,
+                                       [this, index] { closeTabsToLeft(index); });
+        left->setEnabled(index > 0);
         QAction *right = menu.addAction(tr("Close tabs to the right"), this,
                                         [this, index] { closeTabsToRight(index); });
         right->setEnabled(index < m_tabs.size() - 1);
@@ -4104,6 +5161,7 @@ void MainWindow::showTabContextMenu(int index, const QPoint &globalPos)
     }
     menu.addSeparator();
     menu.addAction(m_actReopenTab);
+    addClosedTabsMenu(&menu);
     menu.exec(globalPos);
 }
 
@@ -4192,6 +5250,11 @@ void MainWindow::showOptionsDialog(OptionsDialog::Tab tab)
 {
     OptionsDialog dialog(this);
     dialog.showTab(tab);
+    connect(&dialog, &OptionsDialog::historyCleared, this, [] {
+        for (MainWindow *window : std::as_const(g_windows))
+            window->m_searchHistory->setStringList({});
+        refreshCollections(Locations::home());
+    });
 
     // Every window, these being application settings, and the start menu once
     // for all of them
@@ -4203,17 +5266,38 @@ void MainWindow::showOptionsDialog(OptionsDialog::Tab tab)
 
     connect(&dialog, &OptionsDialog::applyViewToAllFolders, this, [this] {
         // This folder's view becomes the default, and clearing the remembered
-        // ones is what extends it to folders that already had a preference
+        // ones is what extends it to folders that already had a preference.
+        // The sort, grouping and column widths travel with the mode.
         const Settings::ViewMode mode = currentViewMode();
         Settings::clearRememberedViewModes();
         Settings::setDefaultViewMode(mode);
         Settings::setViewModeFor(currentUrl(), mode);
+        const int sortColumn = m_model->sortColumn();
+        const Qt::SortOrder sortOrder = m_model->sortOrder();
+        const int groupColumn = m_fileView->groupColumn();
+        const QByteArray header = m_fileView->headerState();
+        Settings::setDefaultSortColumn(sortColumn);
+        Settings::setDefaultSortOrder(int(sortOrder));
+        Settings::setDefaultGroupColumn(groupColumn);
+        Settings::setHeaderState(header);
+        for (MainWindow *window : std::as_const(g_windows)) {
+            if (window == this)
+                continue;
+            window->m_fileView->setHeaderState(header);
+            window->m_fileView->setGroupColumn(groupColumn);
+            window->m_fileView->sortBy(sortColumn, sortOrder);
+        }
     });
 
     connect(&dialog, &OptionsDialog::resetAllFolders, this, [this] {
         Settings::clearRememberedViewModes();
-        for (MainWindow *window : std::as_const(g_windows))
+        Settings::setDefaultSortColumn(-1);
+        Settings::setDefaultGroupColumn(-1);
+        for (MainWindow *window : std::as_const(g_windows)) {
             window->setViewMode(Settings::defaultViewMode());
+            window->m_fileView->setGroupColumn(-1);
+            window->m_fileView->sortBy(DirectoryModel::Name, Qt::AscendingOrder);
+        }
     });
 
     dialog.exec();
@@ -4231,6 +5315,10 @@ void MainWindow::applyOptions()
     if (Settings::alwaysShowMenus())
         menuBar()->show();
 
+    statusBar()->setVisible(Settings::showStatusBar());
+    updateWindowTitle();
+    updateStatusBar();
+
     // The menu actions are a second view of the same settings
     m_actShowHidden->setChecked(Settings::showHiddenFiles());
     m_actHideExtensions->setChecked(Settings::hideKnownExtensions());
@@ -4241,6 +5329,8 @@ void MainWindow::applyOptions()
     updateNotification();
     updateTabStripVisibility();
     m_places->refresh();
+    if (isCollectionView())
+        reloadCollection();
 
     // A window left somewhere the new mode does not allow moves to where it
     // may be, and the strip says why
@@ -4265,7 +5355,7 @@ void MainWindow::setViewMode(Settings::ViewMode mode)
 {
     // Pages rather than items, so there is no view mode to change, and saving
     // one would make the Control Panel the default for every folder
-    if (isControlPanelView())
+    if (isControlPanelView() || isCollectionView())
         return;
 
     if (isComputerView()) {
@@ -4294,6 +5384,13 @@ void MainWindow::zoomViewMode(int angleDelta)
     if (steps == 0)
         return;
     m_zoomRemainder -= steps * notch;
+    zoomBySteps(steps);
+}
+
+void MainWindow::zoomBySteps(int steps)
+{
+    if (steps == 0)
+        return;
 
     // The modes run largest first, so scrolling up walks the list backwards
     const Settings::ViewMode current = currentViewMode();
@@ -4306,6 +5403,42 @@ void MainWindow::zoomViewMode(int angleDelta)
     setViewMode(Settings::ViewMode(next));
     // The menu ticks its own action group, where from the wheel there is none
     updateActionStates();
+}
+
+void MainWindow::resetZoom()
+{
+    const Settings::ViewMode mode = Settings::defaultViewMode();
+    if (mode == currentViewMode())
+        return;
+    setViewMode(mode);
+    updateActionStates();
+}
+
+void MainWindow::updateStatusBar()
+{
+    if (!m_statusLabel || !statusBar()->isVisible())
+        return;
+
+    const QList<KFileItem> selection = selectedItems();
+    QString text;
+    if (isComputerView()) {
+        text = tr("%1 drives").arg(m_computerModel->rowCount());
+    } else if (isCollectionView()) {
+        text = tr("%1 items").arg(m_collection->count());
+    } else {
+        text = tr("%1 items").arg(m_model->rowCount());
+    }
+    if (!selection.isEmpty()) {
+        qulonglong bytes = 0;
+        for (const KFileItem &item : selection)
+            bytes += qMax<qulonglong>(0, item.size());
+        text += tr("    %1 item(s) selected    %2")
+                    .arg(selection.size())
+                    .arg(Win7Format::byteSize(bytes));
+    }
+    if (!m_freeSpace.isEmpty())
+        text += QStringLiteral("    ") + m_freeSpace;
+    m_statusLabel->setText(text);
 }
 
 void MainWindow::refreshBranding()
@@ -4324,7 +5457,7 @@ void MainWindow::updateListMessage()
 {
     // Nothing to say while the loading page is up, while the drives are
     // showing, or when the folder failed to open
-    if (isComputerView() || m_loading || m_lastLoadFailed || m_model->rowCount() > 0) {
+    if (isComputerView() || isCollectionView() || m_loading || m_lastLoadFailed || m_model->rowCount() > 0) {
         m_fileView->setStatusMessage(QString());
         return;
     }
@@ -4353,6 +5486,12 @@ void MainWindow::updateDetailsPane()
     const QList<KFileItem> selection = selectedItems();
     if (!selection.isEmpty()) {
         m_details->showSelection(selection);
+        return;
+    }
+
+    if (isCollectionView()) {
+        m_details->showContent(locationIcon(currentUrl()), crumbsFor(currentUrl()).last().label,
+                               tr("%1 items").arg(m_collection->count()));
         return;
     }
 
@@ -4393,8 +5532,9 @@ void MainWindow::updateFreeSpace()
             return;   // navigated away while the job was running
 
         m_freeSpace = Win7Format::freeOf(job->availableSize(), job->size());
+        updateStatusBar();
         // A selection made in the meantime owns the pane now
-        if (selectedItems().isEmpty() && !isComputerView())
+        if (selectedItems().isEmpty() && !isComputerView() && !isCollectionView())
             m_details->showFolderSummary(m_model->rowCount(), m_freeSpace);
     });
 }
@@ -4421,13 +5561,14 @@ void MainWindow::updateActionStates()
     // The Control Panel has no files either, so the file commands stand down
     // as they do on the drives page
     const bool controlPanel = isControlPanelView();
-    const bool computer = isComputerView() || controlPanel;
+    const bool collection = isCollectionView();
+    const bool computer = isComputerView() || controlPanel || collection;
     const bool trash = isTrashView();
     const QUrl folder = operationFolder();
 
     // The archive workers are read only, so everything that would write has to
     // stand down
-    const bool readOnly = Archives::isInsideArchive(folder);
+    const bool readOnly = collection || Archives::isInsideArchive(folder);
 
     // Only what can be browsed, a file having no window of its own to open in
     const bool anyBrowsable = std::any_of(selection.cbegin(), selection.cend(),
@@ -4439,10 +5580,11 @@ void MainWindow::updateActionStates()
     m_actOpenNewTab->setEnabled(anyBrowsable && !trash);
     m_actOpenNewWindow->setEnabled(anyBrowsable && !trash);
     m_actOpenWith->setEnabled(any && !trash);
-    m_actCut->setEnabled(any && !trash);
+    m_actCut->setEnabled(any && !trash && !collection);
+    m_actReveal->setEnabled(one && selection.first().url().isLocalFile());
     m_actCopy->setEnabled(any && !trash);
-    m_actShare->setEnabled(any && !trash);
-    m_actCopyPath->setEnabled(any);
+    m_shareButton->setEnabled(any && !trash);
+    m_actCopyPath->setEnabled(any || currentUrl().isLocalFile());
     m_actCreateLink->setEnabled(any && !trash && folder.isLocalFile());
     m_actPaste->setEnabled(!computer && !trash && !readOnly && FileOps::canPaste());
     m_actDelete->setEnabled(any && !trash && !readOnly);
@@ -4451,21 +5593,28 @@ void MainWindow::updateActionStates()
     m_actRename->setEnabled(any && !trash && !readOnly);
     m_newFileMenu->setEnabled(!computer && !trash && !readOnly);
     m_newButton->setEnabled(m_newFileMenu->isEnabled());
+    m_actNewFolder->setEnabled(m_newFileMenu->isEnabled());
     m_computerCommands->setVisible(isComputerView());
     m_fileCommands->setVisible(!computer);
-    m_actProperties->setEnabled(!computer);
+    m_actProperties->setEnabled(!computer || (collection && any));
+    m_revealButton->setVisible(collection);
+    m_sortButton->setVisible(!collection);
+    m_viewButton->setVisible(!collection);
+    m_groupGroup->setEnabled(!collection);
+    m_sortAscending->setEnabled(!collection);
+    m_sortDescending->setEnabled(!collection);
     m_actRestore->setEnabled(any && trash);
     m_actRestore->setVisible(trash);
     m_actRestoreAll->setEnabled(trash && m_model->rowCount() > 0);
     m_actRestoreAll->setVisible(trash);
     m_actEmptyTrash->setEnabled(trash || !computer);
-    m_actSelectAll->setEnabled(!computer);
-    m_actInvertSelection->setEnabled(!computer);
+    m_actSelectAll->setEnabled(!computer || collection);
+    m_actInvertSelection->setEnabled(!computer || collection);
     m_actOpenTerminal->setEnabled(folder.isLocalFile());
     // The Control Panel's home page is as far up as it goes, as Computer is
     const bool controlPanelHome = controlPanel
         && Locations::controlPanelPage(currentUrl()).isEmpty();
-    m_actUp->setEnabled(!isComputerView() && !controlPanelHome);
+    m_actUp->setEnabled(!isComputerView() && !controlPanelHome && !collection);
     m_actUndo->setEnabled(FileOps::isUndoAvailable());
 
     if (m_actGoControlPanel) {
@@ -4486,7 +5635,7 @@ void MainWindow::updateActionStates()
     // being over the file list's columns while drives sort from their own
     const Settings::ViewMode mode = currentViewMode();
     for (QAction *action : m_viewModeGroup->actions()) {
-        action->setEnabled(!controlPanel);
+        action->setEnabled(!controlPanel && !collection);
         action->setChecked(action->data().toInt() == int(mode));
     }
     for (QAction *action : m_sortGroup->actions()) {
@@ -4495,6 +5644,7 @@ void MainWindow::updateActionStates()
     }
     m_sortAscending->setChecked(m_model->sortOrder() == Qt::AscendingOrder);
     m_sortDescending->setChecked(m_model->sortOrder() == Qt::DescendingOrder);
+    updateStatusBar();
 }
 
 void MainWindow::activateIndex(const QModelIndex &index)
@@ -4534,6 +5684,7 @@ void MainWindow::openItems(const QList<KFileItem> &items)
             continue;
         }
 
+        noteFile(item.url());
         // Anything with no archive worker goes to the desktop's handler
         const QUrl archive = Archives::urlFor(item);
         if (archive.isValid()) {
@@ -4660,11 +5811,34 @@ QString MainWindow::displayPath(const QUrl &url)
 
 void MainWindow::handleDrop(QDropEvent *event, const QUrl &destination)
 {
-    if (!destination.isValid() || Locations::isComputer(destination))
+    if (!destination.isValid() || Locations::isComputer(destination)
+        || Locations::isCollection(destination))
         return;
 
-    // The job puts up the copy, move and link menu, performs the transfer and
-    // records it with the undo manager
+    // A release with the right button ends a right-button drag, and
+    // Explorer asks before anything moves. The choice becomes the drop
+    // action the job below then follows, so copy, move and link here are
+    // the same job with three names.
+    if (event->buttons() & Qt::RightButton) {
+        QMenu menu(this);
+        QAction *copy = menu.addAction(tr("Copy here"));
+        QAction *move = menu.addAction(tr("Move here"));
+        QAction *link = menu.addAction(tr("Create shortcuts here"));
+        menu.addSeparator();
+        QAction *cancel = menu.addAction(tr("Cancel"));
+        QAction *picked = menu.exec(QCursor::pos());
+        if (!picked || picked == cancel) {
+            event->ignore();
+            return;
+        }
+        event->setDropAction(picked == copy ? Qt::CopyAction
+                              : picked == move ? Qt::MoveAction
+                                               : Qt::LinkAction);
+    }
+
+    // The job performs the transfer and records it with the undo manager.
+    // Ctrl, Shift and Alt during the drag itself already chose among copy,
+    // move and link, against the actions the drag offered.
     FileOps::dropOn(event, destination, this);
 }
 
@@ -4712,15 +5886,79 @@ void MainWindow::buildItemContextMenu(QMenu &menu,
         return;
     }
 
+    const auto urls = selectedUrls();
+    const bool local = std::all_of(urls.cbegin(), urls.cend(),
+                                   [](const QUrl &url) { return url.isLocalFile(); });
+    if (local) {
+        if (urls.size() == 1 && (isCollectionView() || Locations::isSearch(currentUrl())))
+            menu.addAction(m_actReveal);
+        if (urls.size() == 1 && selection.first().isDir()) {
+            const QUrl folder = urls.first();
+            if (m_places->isPinned(folder))
+                menu.addAction(tr("Unpin from Quick access"), this,
+                               [this, folder] { m_places->unpinFolder(folder); });
+            else if (NavigationPane::canPinFolder(folder))
+                menu.addAction(tr("Pin to Quick access"), this,
+                               [this, folder] { m_places->pinFolder(folder); });
+        } else if (std::none_of(selection.cbegin(), selection.cend(),
+                                [](const KFileItem &item) { return item.isDir(); })) {
+            QStringList paths;
+            const auto favorites = Settings::favoriteFiles();
+            bool allFavorites = true;
+            for (const auto &url : urls) {
+                const QString path = url.toLocalFile();
+                paths.append(path);
+                allFavorites &= favorites.contains(path);
+            }
+            menu.addAction(Aero::themeIcon({"favorites", "starred"}),
+                           allFavorites ? tr("Remove from Favorites") : tr("Add to Favorites"),
+                           this, [paths, allFavorites] {
+                Settings::setFavoriteFiles(paths, !allFavorites);
+                refreshCollections(Locations::home());
+            });
+            if (isCollectionView() && m_collection->recentSelected()) {
+                menu.addAction(tr("Remove from Recent files"), this, [paths] {
+                    Settings::forgetFiles(paths);
+                    refreshCollections(Locations::home());
+                });
+            }
+        }
+        if (FileOps::canCompress()) {
+            auto *compress = menu.addMenu(Aero::themeIcon({"application-zip", "package-x-generic"}),
+                                          tr("Compress to"));
+            const auto addFormat = [this, compress, &urls](const QString &name, const QString &format) {
+                compress->addAction(name, this, [this, urls, format] {
+                    if (!FileOps::compress(urls, this, format))
+                        m_details->showMessage(tr("Creating an archive needs Ark."));
+                });
+            };
+            addFormat(tr("ZIP file"), QStringLiteral("zip"));
+            addFormat(tr("7z file"), QStringLiteral("7z"));
+            addFormat(tr("TAR file"), QStringLiteral("tar"));
+            compress->addSeparator();
+            addFormat(tr("More options..."), {});
+        }
+        menu.addSeparator();
+    }
+
     // Right above cut, where Win7's archive menu puts it
     if (selection.size() == 1 && Archives::isBrowsable(selection.first())) {
         menu.addAction(m_actExtract);
         menu.addSeparator();
     }
 
-    menu.addAction(m_actCut);
+    if (!isCollectionView())
+        menu.addAction(m_actCut);
     menu.addAction(m_actCopy);
     menu.addAction(m_actCopyPath);
+    if (urls.size() == 1)
+        addPathActions(menu, urls.first(), false);
+    addTransferMenus(menu, urls, !isCollectionView());
+    if (isCollectionView()) {
+        menu.addSeparator();
+        menu.addAction(m_actProperties);
+        return;
+    }
     menu.addAction(m_actCreateLink);
     buildSendToMenu(menu.addMenu(tr("Send to")));
 
@@ -4782,6 +6020,7 @@ void MainWindow::buildFolderContextMenu(QMenu &menu)
     if (operationFolder().isLocalFile()) {
         menu.addSeparator();
         const QUrl folder = operationFolder();
+        addPathActions(menu, folder);
         menu.addAction(tr("Disk usage"), this, [this, folder] {
             DiskUsageDialog dialog(folder, this);
             dialog.exec();
@@ -4900,6 +6139,73 @@ void MainWindow::buildSortMenu(QMenu &menu)
     }
 }
 
+void MainWindow::addTransferMenus(QMenu &menu, const QList<QUrl> &sources, bool allowMove)
+{
+    if (sources.isEmpty() || !std::all_of(sources.cbegin(), sources.cend(),
+                                         [](const QUrl &url) { return url.isLocalFile(); }))
+        return;
+
+    for (bool move : {false, true}) {
+        if (move && !allowMove)
+            continue;
+        QMenu *targets = menu.addMenu(move ? tr("Move to") : tr("Copy to"));
+        // Build only the submenu the user actually opens. No filesystem
+        // probes are needed to enumerate the open tabs and pinned folders.
+        connect(targets, &QMenu::aboutToShow, this, [this, targets, sources, move] {
+            targets->clear();
+            targets->setToolTipsVisible(true);
+            const TransferTargets destinations(sources);
+            const auto transfer = [this, sources, move](const QUrl &target) {
+                if (move)
+                    FileOps::move(sources, target, this);
+                else
+                    FileOps::copy(sources, target, this);
+            };
+            QSet<QUrl> seen;
+            const auto add = [&](const QList<QUrl> &folders, const QString &section) {
+                bool first = true;
+                for (const auto &url : folders) {
+                    const QUrl target = url.adjusted(QUrl::NormalizePathSegments | QUrl::StripTrailingSlash);
+                    if (seen.contains(target) || !destinations.accepts(target))
+                        continue;
+                    if (first) {
+                        targets->addSection(section);
+                        first = false;
+                    }
+                    seen.insert(target);
+                    const QString path = target.toLocalFile();
+                    QString label = targets->fontMetrics().elidedText(path, Qt::ElideMiddle, 390);
+                    label.replace(QLatin1Char('&'), QStringLiteral("&&"));
+                    auto *action = targets->addAction(FolderIcons::folder(target), label, this,
+                                                       [transfer, target] { transfer(target); });
+                    action->setToolTip(path);
+                }
+            };
+            QList<QUrl> tabs;
+            for (const auto *window : std::as_const(g_windows)) {
+                for (int i = 0; i < window->m_tabs.size(); ++i)
+                    tabs.append(window->tabUrl(i));
+            }
+            add(tabs, tr("Open tabs"));
+            add(m_places->quickAccessFolders(), tr("Quick access"));
+            if (!seen.isEmpty())
+                targets->addSeparator();
+            targets->addAction(tr("Choose folder..."), this, [this, sources, move, transfer, destinations] {
+                const auto path = QFileDialog::getExistingDirectory(
+                    this, move ? tr("Move to folder") : tr("Copy to folder"),
+                    KIO::upUrl(sources.first()).toLocalFile());
+                if (path.isEmpty())
+                    return;
+                const QUrl target = QUrl::fromLocalFile(path);
+                if (destinations.accepts(target))
+                    transfer(target);
+                else
+                    m_details->showMessage(tr("Choose a different folder outside the selected items."));
+            });
+        });
+    }
+}
+
 void MainWindow::buildSendToMenu(QMenu *menu)
 {
     const QList<QUrl> urls = selectedUrls();
@@ -4991,6 +6297,10 @@ void MainWindow::applyPendingSelection(bool listingFinished)
         return;
     }
 
+    // A large listing arrives in chunks. Restoring a multi-file selection
+    // once keeps the final chunk from replacing all the earlier ones.
+    if (!listingFinished && m_pendingSelection.size() > 1)
+        return;
     m_pendingSelection = m_fileView->selectUrls(m_pendingSelection);
 
     // Dropped once the listing ends, found or not, or a request left pending
@@ -5080,7 +6390,10 @@ QList<KFileItem> MainWindow::selectedItems() const
     // The drives page has devices for rows, and its indices bear no relation to
     // the directory model's
     m_selection.clear();
-    if (m_fileView && !isComputerView() && !isControlPanelView())
+    if (isCollectionView()) {
+        for (const auto &url : m_collection->selectedUrls())
+            m_selection.append(KFileItem(url));
+    } else if (m_fileView && !isComputerView() && !isControlPanelView())
         m_selection = m_model->itemsForIndexes(m_fileView->selectedIndexes());
     m_selectionValid = true;
     return m_selection;

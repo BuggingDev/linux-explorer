@@ -3,6 +3,8 @@
 #include <atomic>
 
 #include <QSettings>
+#include <QStandardPaths>
+#include <QDir>
 #include <QStringList>
 #include <QUrl>
 
@@ -61,7 +63,13 @@ BoolSetting s_notifyUnmountedDrives{"NotifyUnmountedDrives", true};
 BoolSetting s_alwaysShowTabs{"AlwaysShowTabs", true};
 BoolSetting s_externalFoldersInTabs{"ExternalFoldersInTabs", false};
 BoolSetting s_showFrequentFolders{"ShowFrequentFolders", true};
+BoolSetting s_openOnHome{"OpenOnHome", false};
+BoolSetting s_rememberFiles{"RememberFiles", true};
 BoolSetting s_restoreFolderWindows{"RestoreFolderWindows", false};
+BoolSetting s_fullPathInTitle{"FullPathInTitle", false};
+BoolSetting s_showStatusBar{"ShowStatusBar", false};
+BoolSetting s_previewPaneVisible{"PreviewPaneVisible", false};
+BoolSetting s_detailsPaneVisible{"DetailsPaneVisible", true};
 
 // QSettings treats a slash as a group separator, so paths are percent encoded
 QString folderKey(const QUrl &url)
@@ -224,6 +232,83 @@ void setShowFrequentFolders(bool show)
     s_showFrequentFolders.set(show);
 }
 
+bool openOnHome() { return s_openOnHome.get(); }
+void setOpenOnHome(bool on) { s_openOnHome.set(on); }
+bool rememberFiles() { return s_rememberFiles.get(); }
+
+void setRememberFiles(bool on)
+{
+    s_rememberFiles.set(on);
+    if (!on)
+        QSettings().remove(key("RecentFiles"));
+}
+
+QStringList recentFiles()
+{
+    return QSettings().value(key("RecentFiles")).toStringList();
+}
+
+void rememberFile(const QUrl &url)
+{
+    if (!rememberFiles() || !url.isLocalFile())
+        return;
+    const QString path = QDir::cleanPath(url.toLocalFile());
+    QStringList paths = recentFiles();
+    if (paths.value(0) == path)
+        return;
+    paths.removeAll(path);
+    paths.prepend(path);
+    QSettings().setValue(key("RecentFiles"), paths.mid(0, kMaxRecentPaths));
+}
+
+void forgetFiles(const QStringList &paths)
+{
+    QStringList recent = recentFiles();
+    for (const QString &path : paths)
+        recent.removeAll(path);
+    QSettings().setValue(key("RecentFiles"), recent);
+}
+
+void clearHistory()
+{
+    QSettings settings;
+    for (const char *name : {"RecentFiles", "RecentPaths", "RecentSearches"})
+        settings.remove(key(name));
+}
+
+QStringList favoriteFiles()
+{
+    return QSettings().value(key("FavoriteFiles")).toStringList();
+}
+
+void setFavoriteFiles(const QStringList &paths, bool favorite)
+{
+    QStringList files = favoriteFiles();
+    for (const QString &path : paths) {
+        files.removeAll(path);
+        if (favorite)
+            files.append(path);
+    }
+    QSettings().setValue(key("FavoriteFiles"), files);
+}
+
+QStringList galleryFolders()
+{
+    QSettings settings;
+    if (settings.contains(key("GalleryFolders")))
+        return settings.value(key("GalleryFolders")).toStringList();
+    const QString pictures = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    // A disabled XDG pictures directory may resolve to the entire home directory.
+    if (pictures.isEmpty() || QDir(pictures) == QDir::home())
+        return {};
+    return {pictures};
+}
+
+void setGalleryFolders(const QStringList &paths)
+{
+    QSettings().setValue(key("GalleryFolders"), paths);
+}
+
 bool singleClickToOpen()
 {
     return s_singleClickToOpen.get();
@@ -323,6 +408,86 @@ void addRecentSearch(const QString &term)
     while (searches.size() > kMaxRecentPaths)
         searches.removeLast();
     QSettings().setValue(key("RecentSearches"), searches);
+}
+
+bool fullPathInTitle() { return s_fullPathInTitle.get(); }
+void setFullPathInTitle(bool show) { s_fullPathInTitle.set(show); }
+
+bool showStatusBar() { return s_showStatusBar.get(); }
+void setShowStatusBar(bool show) { s_showStatusBar.set(show); }
+
+bool previewPaneVisible() { return s_previewPaneVisible.get(); }
+void setPreviewPaneVisible(bool show) { s_previewPaneVisible.set(show); }
+
+bool detailsPaneVisible() { return s_detailsPaneVisible.get(); }
+void setDetailsPaneVisible(bool show) { s_detailsPaneVisible.set(show); }
+
+QList<QUrl> expandedNavFolders()
+{
+    QList<QUrl> urls;
+    for (const QString &text : QSettings().value(key("ExpandedNavFolders")).toStringList())
+        urls.append(QUrl(text));
+    return urls;
+}
+
+void setExpandedNavFolders(const QList<QUrl> &urls)
+{
+    QStringList texts;
+    texts.reserve(urls.size());
+    for (const QUrl &url : urls)
+        texts.append(url.toString());
+    QSettings().setValue(key("ExpandedNavFolders"), texts);
+}
+
+QString libraryDefaultFolder(const QString &library)
+{
+    QSettings s;
+    s.beginGroup(QStringLiteral("Libraries"));
+    const QString path = s.value(library + QLatin1String("Default")).toString();
+    s.endGroup();
+    return path;
+}
+
+void setLibraryDefaultFolder(const QString &library, const QString &path)
+{
+    QSettings s;
+    s.beginGroup(QStringLiteral("Libraries"));
+    const QString name = library + QLatin1String("Default");
+    if (path.isEmpty())
+        s.remove(name);
+    else
+        s.setValue(name, path);
+    s.endGroup();
+}
+
+int defaultSortColumn()
+{
+    return QSettings().value(key("DefaultSortColumn"), -1).toInt();
+}
+
+void setDefaultSortColumn(int column)
+{
+    QSettings().setValue(key("DefaultSortColumn"), column);
+}
+
+int defaultSortOrder()
+{
+    return QSettings().value(key("DefaultSortOrder"), 0).toInt();
+}
+
+void setDefaultSortOrder(int order)
+{
+    QSettings().setValue(key("DefaultSortOrder"), order);
+}
+
+int defaultGroupColumn()
+{
+    return QSettings().value(key("DefaultGroupColumn"), -1).toInt();
+}
+
+void setDefaultGroupColumn(int column)
+{
+    QSettings().setValue(key("DefaultGroupColumn"), column);
 }
 
 QStringList libraryFolders(const QString &library)
