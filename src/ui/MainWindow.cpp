@@ -655,6 +655,17 @@ QList<MainWindow::Crumb> MainWindow::crumbsFor(const QUrl &url) const
     return crumbs;
 }
 
+QSoundEffect *MainWindow::navSound()
+{
+    if (!m_navSound) {
+        m_navSound = new QSoundEffect(this);
+        m_navSound->setSource(QUrl::fromLocalFile(
+            "/usr/share/sounds/Windows 7/og/Windows Navigation Start.wav"));
+        m_navSound->setVolume(1.0f);
+    }
+    return m_navSound;
+}
+
 MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     : QMainWindow(parent)
     , m_model(new DirectoryModel(this))
@@ -670,10 +681,6 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     setAttribute(Qt::WA_DeleteOnClose);
     setMinimumSize(700, 460);
     resize(940, 620);
-
-    m_navSound.setSource(QUrl::fromLocalFile(
-        "/usr/share/sounds/Windows 7/og/Windows Navigation Start.wav"));
-    m_navSound.setVolume(1.0f);
 
     auto *central = new QWidget;
     // ID scoped, a declaration only sheet matching everything and dragging
@@ -1620,7 +1627,7 @@ void MainWindow::buildNavigationBar()
                 if (i < 0 || i >= m_history.size())
                     return;
                 m_historyIndex = i;
-                m_navSound.play();
+                navSound()->play();
                 showLocation(m_history.at(i));
                 updateNavButtons();
             });
@@ -2896,7 +2903,7 @@ void MainWindow::navigateTo(const QUrl &url)
         return;   // no sound and no history entry for navigating nowhere
     }
 
-    m_navSound.play();
+    navSound()->play();
     m_pendingModeRedirect = redirected;
     pushHistory(target);
     showLocation(target);
@@ -2912,7 +2919,7 @@ void MainWindow::goBack()
 {
     if (m_historyIndex <= 0)
         return;
-    m_navSound.play();
+    navSound()->play();
     --m_historyIndex;
     showLocation(m_history.at(m_historyIndex));
     updateNavButtons();
@@ -2922,7 +2929,7 @@ void MainWindow::goForward()
 {
     if (m_historyIndex >= m_history.size() - 1)
         return;
-    m_navSound.play();
+    navSound()->play();
     ++m_historyIndex;
     showLocation(m_history.at(m_historyIndex));
     updateNavButtons();

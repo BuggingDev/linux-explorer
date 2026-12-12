@@ -689,6 +689,10 @@ private:
     bool m_navigationPaneWasShown = true;
     bool m_detailsPaneWasShown = true;
 
-    QSoundEffect m_navSound;
+    // Created on first use: building it at construction loads the
+    // multimedia backend (and its codecs) before the first window
+    // even shows, for a sound most launches never play
+    QSoundEffect *m_navSound = nullptr;
+    QSoundEffect *navSound();
 
 };
