@@ -335,6 +335,8 @@ private:
     // entry, so Back returns to the folder
     void startSearch();
     void updateSearchFont();
+    // Records a short dictation with whisper.cpp into the search box
+    void dictateSearch();
 
     // A search worker has already matched the term, including in file contents.
     void applySearchFilters(const SearchQuery &query, const QUrl &location, bool matchName);
@@ -576,6 +578,7 @@ private:
     QLineEdit      *m_searchBox = nullptr;
     QAction        *m_searchIcon = nullptr;
     QAction        *m_clearSearch = nullptr;
+    QAction        *m_dictate = nullptr;
     QStringListModel *m_searchHistory = nullptr;
 
     // Shown under the command bar only while search results are up

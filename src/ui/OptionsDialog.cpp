@@ -15,6 +15,7 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QSpinBox>
 #include <QTabWidget>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -149,6 +150,9 @@ OptionsDialog::OptionsDialog(QWidget *parent)
     connect(m_showFrequent, &QCheckBox::toggled, this, touched);
     connect(m_openOnHome, &QCheckBox::toggled, this, touched);
     connect(m_rememberFiles, &QCheckBox::toggled, this, touched);
+    connect(m_storageSense, &QCheckBox::toggled, this, touched);
+    connect(m_storageMinFree, &QSpinBox::valueChanged, this, touched);
+    connect(m_storageAge, &QSpinBox::valueChanged, this, touched);
     connect(m_advanced, &QTreeWidget::itemChanged, this, touched);
 
     // The larger of Windows' size and what the layout needs, since a wider font
@@ -222,6 +226,38 @@ QWidget *OptionsDialog::buildGeneralTab()
     privacy->layout()->addWidget(
         illustrated(Aero::themeIcon({"document-open-recent", "folder"}), privacyColumn));
     layout->addWidget(privacy);
+
+    // Storage Sense: thumbnails and trash only, and only when space runs low
+    QGroupBox *storage = optionGroup(tr("Storage Sense"));
+    m_storageSense = check(tr("Clean old thumbnails and trash when free space runs low"));
+    auto *storageColumn = new QWidget;
+    auto *storageLayout = new QVBoxLayout(storageColumn);
+    storageLayout->setContentsMargins(0, 0, 0, 0);
+    storageLayout->setSpacing(4);
+    storageLayout->addWidget(m_storageSense);
+    auto *freeRow = new QHBoxLayout;
+    freeRow->addWidget(new QLabel(tr("When free space falls below")));
+    m_storageMinFree = new QSpinBox;
+    m_storageMinFree->setRange(128, 1024 * 1024);
+    m_storageMinFree->setSuffix(tr(" MB"));
+    freeRow->addWidget(m_storageMinFree);
+    freeRow->addStretch(1);
+    storageLayout->addLayout(freeRow);
+    auto *ageRow = new QHBoxLayout;
+    ageRow->addWidget(new QLabel(tr("Delete thumbnails and trash older than")));
+    m_storageAge = new QSpinBox;
+    m_storageAge->setRange(1, 3650);
+    m_storageAge->setSuffix(tr(" days"));
+    ageRow->addWidget(m_storageAge);
+    ageRow->addStretch(1);
+    storageLayout->addLayout(ageRow);
+    connect(m_storageSense, &QCheckBox::toggled, this, [this](bool on) {
+        m_storageMinFree->setEnabled(on);
+        m_storageAge->setEnabled(on);
+    });
+    storage->layout()->addWidget(
+        illustrated(Aero::themeIcon({"drive-harddisk", "folder"}), storageColumn));
+    layout->addWidget(storage);
 
     // At once, as in Windows, there being nothing for Cancel to put back
     connect(clear, &QPushButton::clicked, this, [this, clear] {
@@ -467,6 +503,11 @@ void OptionsDialog::load()
     m_showFrequent->setChecked(Settings::showFrequentFolders());
     m_openOnHome->setChecked(Settings::openOnHome());
     m_rememberFiles->setChecked(Settings::rememberFiles());
+    m_storageSense->setChecked(Settings::storageSenseEnabled());
+    m_storageMinFree->setValue(Settings::storageSenseMinFreeMB());
+    m_storageAge->setValue(Settings::storageSenseMaxAgeDays());
+    m_storageMinFree->setEnabled(m_storageSense->isChecked());
+    m_storageAge->setEnabled(m_storageSense->isChecked());
 
     const auto state = [](bool on) {
         return on ? Qt::Checked : Qt::Unchecked;
@@ -508,6 +549,9 @@ void OptionsDialog::save()
     Settings::setShowFrequentFolders(m_showFrequent->isChecked());
     Settings::setOpenOnHome(m_openOnHome->isChecked());
     Settings::setRememberFiles(m_rememberFiles->isChecked());
+    Settings::setStorageSenseEnabled(m_storageSense->isChecked());
+    Settings::setStorageSenseMinFreeMB(m_storageMinFree->value());
+    Settings::setStorageSenseMaxAgeDays(m_storageAge->value());
 
     const auto checked = [](QTreeWidgetItem *item) {
         return item->checkState(0) == Qt::Checked;
@@ -546,6 +590,9 @@ void OptionsDialog::restoreDefaults()
         m_showFrequent->setChecked(true);
         m_openOnHome->setChecked(false);
         m_rememberFiles->setChecked(true);
+        m_storageSense->setChecked(false);
+        m_storageMinFree->setValue(1024);
+        m_storageAge->setValue(30);
         break;
 
     case 1:

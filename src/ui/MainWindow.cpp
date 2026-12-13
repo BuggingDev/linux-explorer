@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 #include "RemoteFiles.h"
 #include "FolderIcons.h"
+#include "MessageBoxes.h"
 #include "Assets.h"
 #include "AccessDialogs.h"
 #include "AddressPath.h"
@@ -88,9 +89,15 @@
 #include <QJsonDocument>
 #include <QKeyEvent>
 #include <QKeySequence>
+#include <QAudioDevice>
+#include <QAudioInput>
 #include <QLabel>
 #include <QLayoutItem>
 #include <QLineEdit>
+#include <QMediaCaptureSession>
+#include <QMediaDevices>
+#include <QMediaRecorder>
+#include <QTemporaryDir>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMimeData>
@@ -879,6 +886,14 @@ MainWindow::MainWindow(const QUrl &startUrl, QWidget *parent)
     m_dwellTimer->setInterval(kDwellMs);
     connect(m_dwellTimer, &QTimer::timeout, this, [this] {
         FrequentFolders::instance()->noteUse(m_dwellUrl);
+    });
+
+    // Storage Sense runs once, shortly after starting, and says so in the
+    // details pane when it actually freed anything
+    QTimer::singleShot(30000, this, [this] {
+        const QString summary = Settings::storageSenseRun();
+        if (!summary.isEmpty())
+            m_details->showMessage(summary);
     });
 
     setupShortcuts();
@@ -2146,6 +2161,10 @@ void MainWindow::buildNavigationBar()
                                           QLineEdit::TrailingPosition);
     m_clearSearch->setToolTip(tr("Clear search (Esc)"));
     connect(m_clearSearch, &QAction::triggered, this, &MainWindow::clearSearch);
+    m_dictate = m_searchBox->addAction(Aero::themeIcon({"microphone", "audio-input-microphone", "media-record"}),
+                                       QLineEdit::TrailingPosition);
+    m_dictate->setToolTip(tr("Dictate into the search box"));
+    connect(m_dictate, &QAction::triggered, this, [this] { dictateSearch(); });
     m_searchBox->setToolTip(tr("Filters this folder as you type. Press Enter to "
                                "search subfolders as well. Filters: kind:image, "
                                "ext:pdf, size:>10MB, date:week."));
@@ -4172,6 +4191,93 @@ void MainWindow::startSearch()
         return;
 
     navigateToSearch(term, folder, Settings::searchFileContents());
+}
+
+// Voice typing for the search box. Qt has no speech recognition of its own,
+// so this records a short clip and hands it to whisper.cpp's command line
+// tool when it is installed; without the tool or a model it says what to
+// install instead of pretending to listen.
+void MainWindow::dictateSearch()
+{
+    const QString whisper = QStandardPaths::findExecutable(QStringLiteral("whisper-cli"));
+    QString model = qEnvironmentVariable("WIN7NUX_WHISPER_MODEL");
+    if (model.isEmpty()) {
+        const QString dir = QDir::homePath() + QStringLiteral("/.local/share/win7nux/whisper");
+        for (const QString &name : {QStringLiteral("ggml-large-v3.bin"), QStringLiteral("ggml-medium.bin"),
+                                    QStringLiteral("ggml-small.bin"), QStringLiteral("ggml-base.bin"),
+                                    QStringLiteral("ggml-tiny.bin")}) {
+            const QString candidate = dir + QLatin1Char('/') + name;
+            if (QFileInfo(candidate).isFile()) {
+                model = candidate;
+                break;
+            }
+        }
+    }
+    if (whisper.isEmpty() || model.isEmpty() || !QFileInfo(model).isFile()) {
+        MessageBoxes::showInformation(this, tr("Voice typing"),
+            tr("Voice typing needs whisper.cpp and a speech model."),
+            tr("Install whisper.cpp and a ggml model in "
+               "~/.local/share/win7nux/whisper/, or set WIN7NUX_WHISPER_MODEL."));
+        return;
+    }
+    const QAudioDevice input = QMediaDevices::defaultAudioInput();
+    if (input.isNull()) {
+        MessageBoxes::showError(this, tr("Voice typing"), tr("No microphone input was found."));
+        return;
+    }
+
+    auto *dir = new QTemporaryDir;
+    const QString wavPath = dir->filePath(QStringLiteral("voice.wav"));
+    auto *session = new QMediaCaptureSession(this);
+    auto *recorder = new QMediaRecorder(this);
+    auto *audioInput = new QAudioInput(input, this);
+    session->setAudioInput(audioInput);
+    session->setRecorder(recorder);
+    recorder->setOutputLocation(QUrl::fromLocalFile(wavPath));
+    recorder->setAudioChannelCount(1);
+    recorder->setAudioSampleRate(16000);
+    m_dictate->setEnabled(false);
+    m_details->showMessage(tr("Listening…"));
+    connect(recorder, &QMediaRecorder::errorChanged, this, [this, session, recorder, dir] {
+        if (recorder->error() == QMediaRecorder::NoError)
+            return;
+        m_dictate->setEnabled(true);
+        m_details->showMessage(tr("Recording failed: %1").arg(recorder->errorString()));
+        session->deleteLater();
+        recorder->deleteLater();
+        delete dir;
+    });
+    connect(recorder, &QMediaRecorder::recorderStateChanged, this,
+            [this, session, recorder, audioInput, dir, wavPath, whisper, model](QMediaRecorder::RecorderState state) {
+        if (state != QMediaRecorder::StoppedState)
+            return;
+        session->deleteLater();
+        recorder->deleteLater();
+        audioInput->deleteLater();
+        auto *process = new QProcess(this);
+        connect(process, &QProcess::finished, this,
+                [this, process, dir, wavPath](int exitCode, QProcess::ExitStatus status) {
+            m_dictate->setEnabled(true);
+            QFile transcribedFile(wavPath + QStringLiteral(".txt"));
+            const QString transcribed = transcribedFile.open(QIODevice::ReadOnly)
+                ? QString::fromUtf8(transcribedFile.readAll()).trimmed() : QString();
+            process->deleteLater();
+            delete dir;
+            if (status == QProcess::NormalExit && exitCode == 0 && !transcribed.isEmpty()) {
+                const QString current = m_searchBox->text();
+                m_searchBox->setText(current.isEmpty() ? transcribed : current + QLatin1Char(' ') + transcribed);
+                m_searchBox->setFocus();
+                m_searchBox->setCursorPosition(m_searchBox->text().size());
+            } else {
+                m_details->showMessage(tr("Nothing was understood."));
+            }
+        });
+        process->start(whisper, {QStringLiteral("-m"), model, QStringLiteral("-f"), wavPath,
+                                  QStringLiteral("-l"), QStringLiteral("tr"), QStringLiteral("-nt"),
+                                  QStringLiteral("-of"), wavPath});
+    });
+    recorder->record();
+    QTimer::singleShot(15000, recorder, &QMediaRecorder::stop);
 }
 
 void MainWindow::openNewWindow(const QUrl &url)

@@ -55,6 +55,9 @@ jobs:
 
   aur:
     name: Publish to AUR
+    # The AUR package is published under the upstream maintainer's name and
+    # SSH key; a fork publishing a release must not try (and fail) to push it.
+    if: github.repository == 'actuallyaridan/linux-explorer'
     needs: build
     runs-on: ubuntu-latest
 

@@ -169,6 +169,19 @@ void setSearchFileContents(bool contents);
 bool searchSubfolders();
 void setSearchSubfolders(bool recursive);
 
+// Folder Options, General, Storage Sense: when free space on the home volume
+// falls below the threshold, thumbnails and trash items older than the age
+// are removed. Off by default; downloads are never touched.
+bool storageSenseEnabled();
+void setStorageSenseEnabled(bool on);
+int storageSenseMinFreeMB();
+void setStorageSenseMinFreeMB(int megabytes);
+int storageSenseMaxAgeDays();
+void setStorageSenseMaxAgeDays(int days);
+// Runs one cleanup pass when enabled and space is low; returns a summary
+// for the details pane, empty when nothing was removed
+QString storageSenseRun();
+
 // Folder Options, View, warn about drives that are connected but not mounted,
 // on by default so the notice is not missed the first time it matters
 bool notifyUnmountedDrives();

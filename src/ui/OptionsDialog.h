@@ -4,6 +4,7 @@
 
 class QCheckBox;
 class QLayout;
+class QSpinBox;
 class QPushButton;
 class QRadioButton;
 class QTabWidget;
@@ -78,6 +79,9 @@ private:
     QCheckBox *m_showFrequent = nullptr;
     QCheckBox *m_openOnHome = nullptr;
     QCheckBox *m_rememberFiles = nullptr;
+    QCheckBox *m_storageSense = nullptr;
+    QSpinBox *m_storageMinFree = nullptr;
+    QSpinBox *m_storageAge = nullptr;
 
     // View
     QTreeWidget *m_advanced = nullptr;

@@ -2,9 +2,15 @@
 
 #include <atomic>
 
+#include <QCoreApplication>
+#include <QDateTime>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QStorageInfo>
 #include <QStringList>
 #include <QUrl>
 
@@ -56,6 +62,7 @@ BoolSetting s_browseInNewWindow{"BrowseInNewWindow", false};
 BoolSetting s_singleClickToOpen{"SingleClickToOpen", false};
 BoolSetting s_searchFileContents{"SearchFileContents", false};
 BoolSetting s_searchSubfolders{"SearchSubfolders", true};
+BoolSetting s_storageSense{"StorageSense", false};
 BoolSetting s_notifyUnmountedDrives{"NotifyUnmountedDrives", true};
 // On by default, and not only for the tabs: with SMOD's titlebar exception
 // the strip carries Explorer's own caption buttons, so defaulting this off
@@ -337,6 +344,110 @@ bool searchSubfolders()
 void setSearchSubfolders(bool recursive)
 {
     s_searchSubfolders.set(recursive);
+}
+
+bool storageSenseEnabled()
+{
+    return s_storageSense.get();
+}
+
+void setStorageSenseEnabled(bool on)
+{
+    s_storageSense.set(on);
+}
+
+int storageSenseMinFreeMB()
+{
+    return qBound(128, QSettings().value(key("StorageSenseMinFreeMB"), 1024).toInt(), 1024 * 1024);
+}
+
+void setStorageSenseMinFreeMB(int megabytes)
+{
+    QSettings().setValue(key("StorageSenseMinFreeMB"), qBound(128, megabytes, 1024 * 1024));
+}
+
+int storageSenseMaxAgeDays()
+{
+    return qBound(1, QSettings().value(key("StorageSenseMaxAgeDays"), 30).toInt(), 3650);
+}
+
+void setStorageSenseMaxAgeDays(int days)
+{
+    QSettings().setValue(key("StorageSenseMaxAgeDays"), qBound(1, days, 3650));
+}
+
+QString storageSenseRun()
+{
+    if (!s_storageSense.get())
+        return {};
+    const QString home = QStandardPaths::writableLocation(QStandardPaths::HomeLocation);
+    const QStorageInfo info(home);
+    if (!info.isValid() || info.bytesFree() >= qint64(storageSenseMinFreeMB()) * 1024 * 1024)
+        return {};
+
+    const QDateTime cutoff = QDateTime::currentDateTime().addDays(-storageSenseMaxAgeDays());
+    qint64 freed = 0;
+    int removed = 0;
+
+    // The generic cache: thumbnails of every application live there, not in
+    // this application's own cache directory
+    const QString thumbs = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation)
+        + QStringLiteral("/thumbnails");
+    QDirIterator it(thumbs, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString path = it.next();
+        const QFileInfo file(path);
+        if (file.lastModified() < cutoff && QFile::remove(path)) {
+            removed++;
+            freed += file.size();
+        }
+    }
+
+    const QString trashRoot = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+        + QStringLiteral("/Trash");
+    const QDir trashDir(trashRoot + QStringLiteral("/files"));
+    const auto sizeOf = [](const QFileInfo &file) {
+        if (!file.isDir())
+            return file.size();
+        qint64 total = 0;
+        QDirIterator walk(file.absoluteFilePath(), QDir::Files, QDirIterator::Subdirectories);
+        while (walk.hasNext())
+            total += QFileInfo(walk.next()).size();
+        return total;
+    };
+    for (const QFileInfo &entry : trashDir.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot)) {
+        // A trashed item's own mtime is when it was made, not deleted; the
+        // trash info file carries the deletion date.
+        QDateTime deleted = entry.lastModified();
+        const QString infoPath = trashRoot + QStringLiteral("/info/") + entry.fileName() + QStringLiteral(".trashinfo");
+        QFile infoFile(infoPath);
+        if (infoFile.open(QIODevice::ReadOnly)) {
+            const QStringList lines = QString::fromUtf8(infoFile.readAll()).split(QLatin1Char('\n'));
+            for (const QString &line : lines) {
+                if (line.startsWith(QLatin1String("DeletionDate="))) {
+                    const QDateTime parsed = QDateTime::fromString(line.mid(13).trimmed(), Qt::ISODate);
+                    if (parsed.isValid())
+                        deleted = parsed;
+                }
+            }
+        }
+        if (deleted >= cutoff)
+            continue;
+        const qint64 size = sizeOf(entry);
+        const bool gone = entry.isDir() ? QDir(entry.absoluteFilePath()).removeRecursively()
+                                        : QFile::remove(entry.absoluteFilePath());
+        if (gone) {
+            QFile::remove(infoPath);
+            removed++;
+            freed += size;
+        }
+    }
+
+    if (!removed)
+        return {};
+    return QCoreApplication::translate("Settings", "Storage Sense freed %1 MB (%2 old items).")
+        .arg(freed / (1024 * 1024))
+        .arg(removed);
 }
 
 bool notifyUnmountedDrives()
