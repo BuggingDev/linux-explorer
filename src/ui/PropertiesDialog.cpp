@@ -26,7 +26,10 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QDateTime>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
+#include <QFormLayout>
 #include <QElapsedTimer>
 #include <QFileDialog>
 #include "SnapshotPath.h"
@@ -1012,10 +1015,23 @@ QWidget *PropertiesDialog::buildSecurityTab()
     layout->setSpacing(10);
 
     auto *intro = Aero::label(
-        tr("Access control list, as reported by getfacl. "
-           "Change permissions with chmod or setfacl from a terminal."));
+        tr("Named user and group entries can be added or removed for this file. "
+           "The full list, as reported by getfacl, is below. The base entry, the "
+           "mask and other controls stay in the General tab's permissions."));
     intro->setWordWrap(true);
     layout->addWidget(intro);
+
+    auto *namedList = new QListWidget;
+    Aero::setPointSize(namedList, 9);
+    layout->addWidget(namedList);
+
+    auto *buttons = new QHBoxLayout;
+    auto *addButton = new QPushButton(tr("Add..."));
+    auto *removeButton = new QPushButton(tr("Remove"));
+    buttons->addWidget(addButton);
+    buttons->addWidget(removeButton);
+    buttons->addStretch(1);
+    layout->addLayout(buttons);
 
     m_securityText = new QPlainTextEdit;
     m_securityText->setReadOnly(true);
@@ -1024,26 +1040,119 @@ QWidget *PropertiesDialog::buildSecurityTab()
     mono.setFamily(QStringLiteral("monospace"));
     Aero::setPointSize(m_securityText, 8);
     m_securityText->setFont(mono);
-    m_securityText->setPlainText(tr("Reading access list..."));
     layout->addWidget(m_securityText, 1);
 
-    if (!m_item.isLocalFile()) {
-        m_securityText->setPlainText(
-            tr("Access lists are available for local files only."));
-    } else if (QStandardPaths::findExecutable(QStringLiteral("getfacl")).isEmpty()) {
-        m_securityText->setPlainText(tr("getfacl is not installed."));
-    } else {
-        auto *process = new QProcess(this);
-        connect(process, &QProcess::finished, this,
-                [this, process](int, QProcess::ExitStatus) {
-            const QString output = QString::fromUtf8(process->readAllStandardOutput()).trimmed();
+    const bool local = m_item.isLocalFile();
+    const bool haveTools = !QStandardPaths::findExecutable(QStringLiteral("getfacl")).isEmpty()
+                        && !QStandardPaths::findExecutable(QStringLiteral("setfacl")).isEmpty();
+    const QString path = m_item.localPath();
+    auto *self = this;
+
+    // getfacl on one local file answers at once; reading it synchronously
+    // keeps the named list and the full text in step after every change.
+    auto refresh = [this, namedList, addButton, removeButton, local, haveTools, path] {
+        namedList->clear();
+        if (!local) {
+            m_securityText->setPlainText(tr("Access lists are available for local files only."));
+        } else if (QStandardPaths::findExecutable(QStringLiteral("getfacl")).isEmpty()) {
+            m_securityText->setPlainText(tr("getfacl is not installed."));
+        } else {
+            QProcess process;
+            process.start(QStringLiteral("getfacl"), {path});
+            process.waitForFinished(3000);
+            const QString output = QString::fromUtf8(process.readAllStandardOutput()).trimmed();
             m_securityText->setPlainText(output.isEmpty()
                 ? tr("getfacl reported nothing for this file.")
                 : output);
-            process->deleteLater();
-        });
-        process->start(QStringLiteral("getfacl"), {m_item.localPath()});
-    }
+            for (const QString &line : output.split(QLatin1Char('\n'))) {
+                // Entries look like user:alice:rwx (a tabbed comment may follow)
+                const QString entry = line.section(QLatin1Char('\t'), 0, 0);
+                const QStringList fields = entry.split(QLatin1Char(':'));
+                if (fields.size() != 3 || fields.at(1).isEmpty()
+                    || (fields.at(0) != QLatin1String("user") && fields.at(0) != QLatin1String("group")))
+                    continue;
+                auto *item = new QListWidgetItem;
+                item->setText(tr("%1 %2: %3").arg(fields.at(0) == QLatin1String("user") ? tr("User") : tr("Group"),
+                                                   fields.at(1), fields.at(2)));
+                item->setData(Qt::UserRole, fields.at(0) + QLatin1Char(':') + fields.at(1));
+                namedList->addItem(item);
+            }
+        }
+        const bool editable = local && haveTools;
+        addButton->setEnabled(editable);
+        removeButton->setEnabled(editable && namedList->count() > 0);
+    };
+
+    auto runSetfacl = [this, self, path, refresh](const QStringList &arguments) {
+        QProcess process;
+        process.start(QStringLiteral("setfacl"), arguments + QStringList{path});
+        process.waitForFinished(5000);
+        const QString error = QString::fromUtf8(process.readAllStandardError()).trimmed();
+        if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+            MessageBoxes::showError(self, tr("Security"),
+                tr("setfacl could not change the access list."), error);
+            return;
+        }
+        refresh();
+    };
+
+    connect(addButton, &QPushButton::clicked, this, [this, runSetfacl] {
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Add access entry"));
+        auto *form = new QFormLayout(&dialog);
+        auto *type = new QComboBox(&dialog);
+        type->addItem(tr("User"), QStringLiteral("u"));
+        type->addItem(tr("Group"), QStringLiteral("g"));
+        form->addRow(tr("Type"), type);
+        auto *name = new QLineEdit(&dialog);
+        name->setPlaceholderText(tr("User or group name"));
+        form->addRow(tr("Name"), name);
+        auto *perms = new QWidget(&dialog);
+        auto *permRow = new QHBoxLayout(perms);
+        permRow->setContentsMargins(0, 0, 0, 0);
+        auto *read = new QCheckBox(tr("Read"), perms);
+        auto *write = new QCheckBox(tr("Write"), perms);
+        auto *exec = new QCheckBox(tr("Execute"), perms);
+        permRow->addWidget(read);
+        permRow->addWidget(write);
+        permRow->addWidget(exec);
+        permRow->addStretch(1);
+        form->addRow(tr("Permissions"), perms);
+        auto *buttonsBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+        form->addRow(buttonsBox);
+        connect(buttonsBox, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttonsBox, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted)
+            return;
+        const QString who = name->text().trimmed();
+        if (who.isEmpty() || who.contains(QLatin1Char(':')) || who.contains(QLatin1Char('/'))) {
+            MessageBoxes::showError(this, tr("Security"), tr("Give a user or group name."));
+            return;
+        }
+        const QString spec = type->currentData().toString() + QLatin1Char(':') + who + QLatin1Char(':')
+            + (read->isChecked() ? QLatin1Char('r') : QLatin1Char('-'))
+            + (write->isChecked() ? QLatin1Char('w') : QLatin1Char('-'))
+            + (exec->isChecked() ? QLatin1Char('x') : QLatin1Char('-'));
+        runSetfacl({QStringLiteral("-m"), spec});
+    });
+
+    connect(removeButton, &QPushButton::clicked, this, [this, namedList, runSetfacl] {
+        const auto *item = namedList->currentItem();
+        if (!item)
+            return;
+        const QStringList fields = item->data(Qt::UserRole).toString().split(QLatin1Char(':'));
+        if (fields.size() != 2)
+            return;
+        const QString spec = (fields.at(0) == QLatin1String("user") ? QLatin1String("u") : QLatin1String("g"))
+            + QLatin1Char(':') + fields.at(1);
+        runSetfacl({QStringLiteral("-x"), spec});
+    });
+    connect(namedList, &QListWidget::currentRowChanged, this,
+            [removeButton, namedList, local, haveTools](int row) {
+        removeButton->setEnabled(local && haveTools && row >= 0);
+    });
+
+    refresh();
     return page;
 }
 
