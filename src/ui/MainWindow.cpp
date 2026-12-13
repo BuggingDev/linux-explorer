@@ -4201,7 +4201,14 @@ void MainWindow::startSearch()
 // this says what to install instead of pretending to listen.
 void MainWindow::dictateSearch()
 {
-    const QString dikte = QStandardPaths::findExecutable(QStringLiteral("dikte"));
+    QString dikte = QStandardPaths::findExecutable(QStringLiteral("dikte"));
+    if (dikte.isEmpty()) {
+        // Dikte installs into ~/.local/bin, which a desktop session's PATH
+        // does not always contain
+        const QString localBin = QDir::homePath() + QStringLiteral("/.local/bin/dikte");
+        if (QFileInfo(localBin).isExecutable())
+            dikte = localBin;
+    }
     if (!dikte.isEmpty()) {
         if (m_dictating) {
             auto *process = new QProcess(this);

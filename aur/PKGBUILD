@@ -26,7 +26,8 @@ optdepends=('kfilemetadata: image, media and document details in Properties'
             'kdenetwork-filesharing: Samba browsing behind Map network drive'
             'polkit: installing and uninstalling programs from the Control Panel'
             'yay: reinstalling AUR programs from Programs and Features'
-            'ufw: firewall status on the Firewall page of the Control Panel')
+            'ufw: firewall status on the Firewall page of the Control Panel'
+            'dikte: voice typing in the search box (github.com/yusufipk/dikte)')
 # The Control Panel used to be its own package, which installed the same
 # start menu entry and is replaced by this one
 provides=('linux-control')
