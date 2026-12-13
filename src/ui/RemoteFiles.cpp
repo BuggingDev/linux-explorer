@@ -22,6 +22,7 @@
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QTimer>
 
 #include <algorithm>
 #include <cstdio>
@@ -108,38 +109,79 @@ void sendFiles(QWidget *window, const QString &device, const QList<QUrl> &urls)
         auto request = QDBusMessage::createMethodCall(service, device + QStringLiteral("/share"),
             QStringLiteral("org.kde.kdeconnect.device.share"), QStringLiteral("shareUrl"));
         request << url.toString(QUrl::FullyEncoded);
+        const QString fileName = QFileInfo(url.toLocalFile()).fileName();
         auto *pending = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(request), window);
-        QObject::connect(pending, &QDBusPendingCallWatcher::finished, window, [window, pending] {
+        QObject::connect(pending, &QDBusPendingCallWatcher::finished, window, [window, pending, fileName] {
             pending->deleteLater();
             if (pending->isError())
                 MessageBoxes::showError(window, tr("Nearby sharing"), tr("KDE Connect could not send the file."),
                                         pending->error().message());
+            else
+                MessageBoxes::showInformation(window, tr("Nearby sharing"),
+                                              tr("Sent to the device."), fileName);
         });
     }
 }
 
+void fetchDevices(QMenu *menu, QWidget *window, const QList<QUrl> &urls, QAction *status, bool retry);
+
 void nearby(QMenu *menu, QWidget *window, const QList<QUrl> &urls)
 {
     menu->clear();
-    auto *status = menu->addAction(tr("Looking for paired devices…"));
+    auto *status = menu->addAction(tr("Looking for paired devices\u2026"));
     status->setEnabled(false);
     menu->addSeparator();
-    menu->addAction(tr("Pair a device…"), window, [window] {
+    menu->addAction(tr("Pair a device\u2026"), window, [window] {
         if (!QProcess::startDetached(QStringLiteral("kdeconnect-app"), QStringList{}))
             MessageBoxes::showInformation(window, tr("Nearby sharing"),
                 tr("Install KDE Connect on both devices."),
                 tr("Connect to the same network, then pair the devices in System Settings."));
     });
+    fetchDevices(menu, window, urls, status, false);
+}
 
+// The daemon is normally autostarted with the session, but a session that
+// began before KDE Connect was installed has none. Start it once and look
+// again before declaring sharing unavailable.
+void fetchDevices(QMenu *menu, QWidget *window, const QList<QUrl> &urls, QAction *status, bool retry)
+{
     auto request = QDBusMessage::createMethodCall(service, QStringLiteral("/modules/kdeconnect"),
         QStringLiteral("org.kde.kdeconnect.daemon"), QStringLiteral("devices"));
     request << true << true; // reachable and paired
     auto *pending = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(request, 4000), status);
-    QObject::connect(pending, &QDBusPendingCallWatcher::finished, status, [=] {
+    QObject::connect(pending, &QDBusPendingCallWatcher::finished, status,
+                     [menu, window, urls, status, retry, pending] {
         QDBusPendingReply<QStringList> reply = *pending;
         pending->deleteLater();
-        if (reply.isError() || reply.value().isEmpty()) {
-            status->setText(reply.isError() ? tr("KDE Connect unavailable") : tr("No paired devices online"));
+        if (reply.isError()) {
+            const QString daemon = QStandardPaths::findExecutable(QStringLiteral("kdeconnectd"));
+            if (daemon.isEmpty()) {
+                status->setText(tr("KDE Connect is not installed"));
+            } else if (!retry) {
+                status->setText(tr("Starting KDE Connect\u2026"));
+                QProcess::startDetached(daemon, {});
+                QTimer::singleShot(900, status,
+                                   [menu, window, urls, status] { fetchDevices(menu, window, urls, status, true); });
+            } else {
+                status->setText(tr("KDE Connect daemon unavailable"));
+            }
+            return;
+        }
+        if (reply.value().isEmpty()) {
+            // Paired but unreachable devices are worth naming: "none
+            // online" alone sends the user pairing again from scratch.
+            auto paired = QDBusMessage::createMethodCall(service, QStringLiteral("/modules/kdeconnect"),
+                QStringLiteral("org.kde.kdeconnect.daemon"), QStringLiteral("devices"));
+            paired << false << true;
+            auto *query = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(paired, 4000), status);
+            QObject::connect(query, &QDBusPendingCallWatcher::finished, status, [status, query] {
+                QDBusPendingReply<QStringList> answer = *query;
+                query->deleteLater();
+                const int offline = answer.isError() ? 0 : answer.value().size();
+                status->setText(offline > 0
+                    ? tr("%1 paired device(s) offline").arg(offline)
+                    : tr("No paired devices"));
+            });
             return;
         }
         status->setText(tr("Send to"));
@@ -161,6 +203,7 @@ void nearby(QMenu *menu, QWidget *window, const QList<QUrl> &urls)
         }
     });
 }
+
 } // namespace
 
 QUrl RemoteFiles::offlineFolder(QWidget *window)

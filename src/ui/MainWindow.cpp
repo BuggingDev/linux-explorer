@@ -2169,7 +2169,14 @@ void MainWindow::buildNavigationBar()
                          QLatin1String(Aero::Palette::Surface),
                          QLatin1String(Aero::Palette::Text)));
         } else {
-            m_searchBox->setStyleSheet(QString());   // back to AeroQt's glass
+            // AeroQt's glass stylesheet paints the text white; on this box's
+            // light ground that made the typed term invisible once unfocused.
+            m_searchBox->setStyleSheet(
+                QStringLiteral("QLineEdit { border: 1px solid %1; border-radius: 2px;"
+                               " background: %2; color: %3; }")
+                    .arg(QLatin1String(Aero::Palette::StripRule),
+                         QLatin1String(Aero::Palette::Surface),
+                         QLatin1String(Aero::Palette::Text)));
         }
     });
 
@@ -4123,8 +4130,18 @@ void MainWindow::navigateToSearch(const QString &originalText, const QUrl &folde
     }
 
     // An installed Baloo worker may have a disabled, stale or partial index.
-    // Scan the requested folder unless the user explicitly chose the index.
-    const bool useBaloo = balooKnown && indexed && !query.term.isEmpty();
+    // Scan the requested folder unless the user explicitly chose the index,
+    // and only then when the indexer is actually running. The worker being
+    // merely activatable says nothing: with the indexer off it answers
+    // every query with an empty listing, which looks like "no matches".
+    bool useBaloo = balooKnown && indexed && !query.term.isEmpty();
+    if (useBaloo
+        && QDBusConnection::sessionBus().interface()->serviceOwner(
+               QStringLiteral("org.kde.baloo")).value().isEmpty()) {
+        useBaloo = false;
+        m_details->showMessage(tr("Baloo index is off, so scanning this folder directly. "
+                                   "Enable Baloo in System Settings for indexed content search."));
+    }
     if (!useBaloo && !walkKnown) {
         m_details->showMessage(tr("Install kio-extras to scan this folder, or select Index only for potentially incomplete results."));
         return;
