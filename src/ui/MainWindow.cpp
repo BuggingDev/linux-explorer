@@ -4193,12 +4193,55 @@ void MainWindow::startSearch()
     navigateToSearch(term, folder, Settings::searchFileContents());
 }
 
-// Voice typing for the search box. Qt has no speech recognition of its own,
-// so this records a short clip and hands it to whisper.cpp's command line
-// tool when it is installed; without the tool or a model it says what to
-// install instead of pretending to listen.
+// Voice typing for the search box. Qt has no speech recognition of its own.
+// Dikte (yusufipk/dikte) is preferred when installed: it owns the
+// microphone, the model and the cleanup, and answers a toggle with the
+// transcript as JSON on stdout. Without it, a short clip is recorded here
+// and handed to whisper.cpp's command line tool; with neither installed
+// this says what to install instead of pretending to listen.
 void MainWindow::dictateSearch()
 {
+    const QString dikte = QStandardPaths::findExecutable(QStringLiteral("dikte"));
+    if (!dikte.isEmpty()) {
+        if (m_dictating) {
+            auto *process = new QProcess(this);
+            connect(process, &QProcess::finished, this,
+                    [this, process](int exitCode, QProcess::ExitStatus status) {
+                m_dictating = false;
+                m_dictate->setEnabled(true);
+                QString transcribed;
+                const QByteArray output = process->readAllStandardOutput();
+                const QJsonDocument doc = QJsonDocument::fromJson(output);
+                if (doc.isObject())
+                    transcribed = doc.object().value(QStringLiteral("text")).toString().trimmed();
+                if (transcribed.isEmpty())
+                    transcribed = QString::fromUtf8(output).trimmed();
+                process->deleteLater();
+                if (status == QProcess::NormalExit && exitCode == 0 && !transcribed.isEmpty()) {
+                    const QString current = m_searchBox->text();
+                    m_searchBox->setText(current.isEmpty() ? transcribed : current + QLatin1Char(' ') + transcribed);
+                    m_searchBox->setCursorPosition(m_searchBox->text().size());
+                } else {
+                    m_details->showMessage(tr("Nothing was understood."));
+                }
+            });
+            process->start(dikte, {QStringLiteral("toggle"), QStringLiteral("--wait"), QStringLiteral("--json")});
+            QTimer::singleShot(180000, process, &QProcess::kill);
+            return;
+        }
+        m_dictating = true;   // the button stays live: clicking it again stops
+        m_searchBox->setFocus();
+        m_details->showMessage(tr("Listening… click the microphone again when done."));
+        QProcess::startDetached(dikte, {QStringLiteral("toggle")});
+        QTimer::singleShot(120000, this, [this] {
+            if (m_dictating) {
+                m_dictating = false;
+                m_dictate->setEnabled(true);
+            }
+        });
+        return;
+    }
+
     const QString whisper = QStandardPaths::findExecutable(QStringLiteral("whisper-cli"));
     QString model = qEnvironmentVariable("WIN7NUX_WHISPER_MODEL");
     if (model.isEmpty()) {
@@ -4215,9 +4258,9 @@ void MainWindow::dictateSearch()
     }
     if (whisper.isEmpty() || model.isEmpty() || !QFileInfo(model).isFile()) {
         MessageBoxes::showInformation(this, tr("Voice typing"),
-            tr("Voice typing needs whisper.cpp and a speech model."),
-            tr("Install whisper.cpp and a ggml model in "
-               "~/.local/share/win7nux/whisper/, or set WIN7NUX_WHISPER_MODEL."));
+            tr("Voice typing needs Dikte or whisper.cpp with a speech model."),
+            tr("Install Dikte from github.com/yusufipk/dikte, or whisper.cpp with a ggml model in "
+               "~/.local/share/win7nux/whisper/ (or set WIN7NUX_WHISPER_MODEL)."));
         return;
     }
     const QAudioDevice input = QMediaDevices::defaultAudioInput();

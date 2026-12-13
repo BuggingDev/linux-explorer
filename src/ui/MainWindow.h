@@ -579,6 +579,7 @@ private:
     QAction        *m_searchIcon = nullptr;
     QAction        *m_clearSearch = nullptr;
     QAction        *m_dictate = nullptr;
+    bool            m_dictating = false;
     QStringListModel *m_searchHistory = nullptr;
 
     // Shown under the command bar only while search results are up
