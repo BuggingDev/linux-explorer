@@ -49,11 +49,16 @@ inline void launchDetached(QWidget *parent, const QStringList &cmd)
     QStringList args = cmd;
     const QString program = args.takeFirst();
     if (QStandardPaths::findExecutable(program).isEmpty()) {
-        MessageBoxes::showError(parent, QStringLiteral("Control Panel"),
-            QStringLiteral("\"%1\" is not installed.").arg(program));
+        const auto package = program == "kcmshell6" ? QStringLiteral("kde-cli-tools")
+            : program == "timeshift-gtk" ? QStringLiteral("timeshift") : program;
+        MessageBoxes::showError(parent, QObject::tr("Control Panel"),
+            QObject::tr("%1 is not installed.").arg(program),
+            QObject::tr("Open your distribution's package manager, install %1 and try again. Package names can vary.").arg(package));
         return;
     }
-    QProcess::startDetached(program, args);
+    if (!QProcess::startDetached(program, args))
+        MessageBoxes::showError(parent, QObject::tr("Control Panel"),
+                                QObject::tr("Could not start %1.").arg(program));
 }
 
 } // namespace ControlPanel

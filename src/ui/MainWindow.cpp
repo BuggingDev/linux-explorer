@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "RemoteFiles.h"
 #include "FolderIcons.h"
 #include "Assets.h"
 #include "AccessDialogs.h"
@@ -1457,6 +1458,11 @@ void MainWindow::buildMenuBar()
     file->addAction(m_actOpenNewTab);
     file->addAction(m_actOpenNewWindow);
     file->addAction(m_actOpenWith);
+    file->addAction(tr("Offline files"), this, [this] {
+        const auto folder = RemoteFiles::offlineFolder(this);
+        if (folder.isValid())
+            navigateTo(folder);
+    });
     file->addSeparator();
     file->addAction(m_actCreateLink);
     file->addAction(m_actRename);
@@ -2465,17 +2471,11 @@ void MainWindow::setCrumbTrail(const QUrl &url)
     const auto addArrow = [this](const QUrl &parent) {
         const QColor arrowColor = Aero::Palette::rgb(Aero::Palette::CrumbArrow);
         auto *arrow = new Aero::LinkLabel;
-        // Win7's separator is the double chevron, drawn here as the same
-        // single arrow twice, overlapping; it is also the dropdown the
-        // click below opens
-        const QPixmap single = Aero::arrowPixmap(Qt::RightArrow, arrowColor, 6);
-        QPixmap chevrons(single.width() * 2 - 2, single.height());
-        chevrons.fill(Qt::transparent);
-        QPainter painter(&chevrons);
-        painter.drawPixmap(0, 0, single);
-        painter.drawPixmap(single.width() - 2, 0, single);
-        painter.end();
-        arrow->setPixmap(chevrons);
+        // Keep the small triangle centered in an easy-to-click menu target.
+        arrow->setPixmap(Aero::arrowPixmap(Qt::RightArrow, arrowColor, 7));
+        arrow->setContentsMargins(3, 0, 3, 0);
+        arrow->setAlignment(Qt::AlignCenter);
+        arrow->setAccessibleName(parent.isValid() ? tr("Show subfolders") : tr("Show locations"));
         m_crumbArrows.insert(arrow, parent);
         connect(arrow, &Aero::LinkLabel::clicked, this,
                 [this, arrow] { showCrumbMenu(arrow); });
@@ -2725,6 +2725,8 @@ QWidget *MainWindow::buildCommandBar()
             return;
         m_itemActions->setItemListProperties(KFileItemListProperties(KFileItemList(items)));
         m_itemActions->addActionsTo(shareMenu);
+        if (std::none_of(items.begin(), items.end(), [](const KFileItem &item) { return item.isDir(); }))
+            RemoteFiles::addActions(*shareMenu, this, selectedUrls());
         if (shareMenu->isEmpty())
             shareMenu->addAction(tr("No sharing services are installed."))->setEnabled(false);
     });
@@ -2922,7 +2924,16 @@ QWidget *MainWindow::buildSearchAgainBar()
     };
 
     link(tr("Computer"), false, true);
-    link(tr("File Contents"), true, false);
+    link(tr("File Contents (scan)"), true, false);
+    if (KProtocolInfo::isKnownProtocol(QStringLiteral("baloosearch"))) {
+        auto *indexed = new Aero::LinkLabel(tr("Index only"));
+        indexed->setToolTip(tr("Fast results from Baloo. Files outside the current index are omitted."));
+        connect(indexed, &Aero::LinkLabel::clicked, this, [this] {
+            const auto url = currentUrl();
+            navigateToSearch(Locations::searchTerm(url), Locations::searchFolder(url), true, true);
+        });
+        row->addWidget(indexed);
+    }
     row->addStretch(1);
 
     return m_searchAgainBar;
@@ -4091,7 +4102,7 @@ void MainWindow::applySearchFilters(const SearchQuery &query, const QUrl &locati
 }
 
 void MainWindow::navigateToSearch(const QString &originalText, const QUrl &folder,
-                                  bool contents)
+                                  bool contents, bool indexed)
 {
     const SearchQuery query = SearchQueryParser::parse(originalText);
     if (query.isEmpty() || !folder.isValid())
@@ -4111,10 +4122,13 @@ void MainWindow::navigateToSearch(const QString &originalText, const QUrl &folde
         return;
     }
 
-    // A contents search goes to the index when there is one: Baloo answers
-    // in moments what the walking worker reads file by file, and the folder
-    // scope is narrowed back afterwards by the post-filter
-    const bool useBaloo = contents && balooKnown && !query.term.isEmpty();
+    // An installed Baloo worker may have a disabled, stale or partial index.
+    // Scan the requested folder unless the user explicitly chose the index.
+    const bool useBaloo = balooKnown && indexed && !query.term.isEmpty();
+    if (!useBaloo && !walkKnown) {
+        m_details->showMessage(tr("Install kio-extras to scan this folder, or select Index only for potentially incomplete results."));
+        return;
+    }
     const QUrl target = useBaloo
         ? Locations::balooSearch(folder, query.term, originalText)
         : Locations::search(folder,
@@ -5306,7 +5320,11 @@ void MainWindow::updateListMessage()
     // An empty search result says something different from an empty folder
     const bool searching = Locations::isSearch(currentUrl())
                         || !m_searchBox->text().isEmpty();
-    if (searching)
+    if (Locations::isBalooSearch(currentUrl()))
+        m_fileView->setStatusMessage(tr("No indexed matches. Baloo may be disabled, out of date or missing this folder. Choose File Contents (scan) to search directly."));
+    else if (QUrlQuery(currentUrl()).hasQueryItem(QStringLiteral("checkContent")))
+        m_fileView->setStatusMessage(tr("No matches in names or readable text. For PDF and other documents, try Index only with Baloo enabled."));
+    else if (searching)
         m_fileView->setStatusMessage(tr("No items match your search."));
     else
         m_fileView->setStatusMessage(tr("This folder is empty."));
@@ -5794,6 +5812,8 @@ void MainWindow::buildItemContextMenu(QMenu &menu,
     menu.addAction(m_actCopyPath);
     if (urls.size() == 1)
         addPathActions(menu, urls.first(), false);
+    if (std::none_of(selection.begin(), selection.end(), [](const KFileItem &item) { return item.isDir(); }))
+        RemoteFiles::addActions(menu, this, urls);
     addTransferMenus(menu, urls, !isCollectionView());
     if (isCollectionView()) {
         menu.addSeparator();

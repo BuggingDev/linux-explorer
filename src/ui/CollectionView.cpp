@@ -262,11 +262,13 @@ private:
                 return;
             // Square decoration boxes keep captions aligned for landscape and portrait images.
             const int edge = qMax(240, qMax(preview.width(), preview.height()));
-            QPixmap tile(edge, edge);
-            tile.fill(Qt::transparent);
-            QPainter painter(&tile);
-            painter.drawPixmap((edge - preview.width()) / 2, (edge - preview.height()) / 2, preview);
-            painter.end();
+            QPixmap tile = preview;
+            if (preview.size() != QSize(edge, edge) || preview.devicePixelRatio() != 1) {
+                tile = QPixmap(edge, edge);
+                tile.fill(Qt::transparent);
+                QPainter painter(&tile);
+                painter.drawPixmap((edge - preview.width()) / 2, (edge - preview.height()) / 2, preview);
+            }
             m_cache.insert(m_rows.at(row), new QIcon(tile), 1 + edge * edge * 4 / 1024);
             Q_EMIT dataChanged(index(row), index(row), {Qt::DecorationRole});
         });

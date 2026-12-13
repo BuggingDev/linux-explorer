@@ -35,6 +35,15 @@ Masaüstünün tamamında aynı görünüm için [AeroThemePlasma](https://githu
 
 ### Sekmeler ve dosya işlemleri
 
+- Uzak bir dosyaya sağ tıklayıp **Online only > Keep offline** ile salt okunur
+  bir kopya kaydedin. Bağlantı yokken **File > Offline files** klasörünü açın.
+  **Available offline** menüsünde kopyayı yenileyebilir veya yalnızca yerel
+  kopyayı silebilirsiniz. Yenileme elle yapılır. Değişikliklerinizi başka bir
+  dosyaya kaydedin. KIO sağlayıcısı gereklidir.
+- Yerel dosyaları seçip **Share with > Nearby sharing** üzerinden eşleşmiş,
+  çevrimiçi bir KDE Connect cihazına gönderin. **Pair a device** eşleştirme
+  uygulamasını açar. İki cihazda da KDE Connect kurulu olmalıdır.
+
 - Adres çubuğunda bir üst klasöre orta tuşla tıklayarak onu yeni sekmede açabilirsin.
   Dosyaları üst klasöre sürükleyerek kopyalayabilir, taşıyabilir veya bağlantı oluşturabilirsin.
   Dar pencerelerde ilk ok gizlenen üst klasörleri listeler.
@@ -54,7 +63,11 @@ Masaüstünün tamamında aynı görünüm için [AeroThemePlasma](https://githu
 ### Arama ve özellikler
 
 - Arama kutusu `kind:image`, `ext:pdf`, `size:>10MB` ve `date:week` filtrelerini tanır,
-  son aramaları hatırlar. İçerik aramalarında varsa Baloo dizinini kullanır.
+  son aramaları hatırlar. **File Contents (scan)** okunabilir metni
+  kio-extras ile tarar. **Index only** yalnız Baloo kapsamını arar.
+  KRunner, Başlat ve Run7 ile Belgeler, Masaüstü ve İndirilenler içindeki
+  dosya adlarını paylaşır. En az 3 karakter gerekir. Klasör başına en fazla
+  12.000 dosya veya yaklaşık 120 ms taranır. İlk 20 sonuç döner.
 - Ayrıntılar görünümünde oluşturulma ve erişim tarihlerini gösterebilir, bu sütunlara göre sıralama ve gruplama yapabilirsin.
 - Özellikler’deki **Ayrıntılar** sekmesi KFileMetaData üzerinden resim boyutlarını, medya etiketlerini,
   süreyi ve belge sayfa sayısını gösterir. **Özelleştir** klasör şablonunu ve simgesini,

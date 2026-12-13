@@ -75,6 +75,7 @@ add_executable(explorer
     src/ui/OptionsDialog.cpp
     src/ui/PropertiesDialog.cpp
     src/ui/MainWindow.cpp
+    src/ui/RemoteFiles.cpp
     src/ui/RunDialog.cpp
     src/ui/NavigationPane.cpp
     src/ui/CollectionView.cpp
@@ -241,5 +242,11 @@ endif()
 configure_file(dbus/org.freedesktop.FileManager1.service.in
                ${CMAKE_CURRENT_BINARY_DIR}/io.github.actuallyaridan.LinuxExplorer.FileManager1.service
                @ONLY)
+add_executable(explorer-local-files src/LocalFilesRunner.cpp)
+target_link_libraries(explorer-local-files PRIVATE Qt6::Core Qt6::DBus)
+install(TARGETS explorer-local-files RUNTIME DESTINATION bin)
+configure_file(dbus/org.win7nux.LocalFiles.service.in org.win7nux.LocalFiles.service @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/org.win7nux.LocalFiles.service DESTINATION share/dbus-1/services)
+install(FILES dbus/win7nux-local-files.desktop DESTINATION share/krunner/dbusplugins)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/io.github.actuallyaridan.LinuxExplorer.FileManager1.service
         DESTINATION share/dbus-1/services)

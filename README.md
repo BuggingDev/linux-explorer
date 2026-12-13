@@ -55,8 +55,11 @@ This fork changes linux-explorer to look more like Windows 7:
   folder. On WSL, paste a Windows path or choose **Copy as Windows path**
   for a local file, folder or tab. Conversion uses `wslpath`.
 - The search box understands Win7-style filters (`kind:image`, `ext:pdf`,
-  `size:>10MB`, `date:week`) and remembers recent searches. A contents
-  search goes to the Baloo index when there is one.
+  `size:>10MB`, `date:week`) and remembers recent searches. **File Contents (scan)**
+  searches readable text with kio-extras. **Index only** uses Baloo and can
+  miss files outside its coverage. The local KRunner provider shares filename
+  matches with Start and Run7 from Documents, Desktop and Downloads (3 or
+  more characters, up to 12,000 entries or about 120 ms per folder, top 20).
 - Details view has Date created and Date accessed columns, for sorting
   and grouping as well as showing.
 - Properties has more tabs: Details (image dimensions, media tags and
@@ -77,6 +80,18 @@ This fork changes linux-explorer to look more like Windows 7:
 The AUR package and the release binary below are upstream's, without these
 changes. To get this fork, clone this repository and follow
 [Building it yourself](#building-it-yourself).
+
+## Offline files and nearby sharing
+
+Right-click a remote file and choose **Online only > Keep offline**. Use
+**File > Offline files** without a connection. Under **Available offline**,
+refresh the read-only snapshot manually or free its local space. Save edits
+elsewhere. Explorer never uploads them. Supported KIO URLs include WebDAV,
+SMB, SFTP, FTP, Google Drive and OneDrive when their workers are installed.
+
+Select local files and choose **Share with > Nearby sharing** to send them to
+an online paired device. Install KDE Connect on both ends and use **Pair a
+device** to open its pairing screen.
 
 ## Installing
 

@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.win7nux.LocalFiles
+Exec=@EXPLORER_INSTALL_BINDIR@/explorer-local-files

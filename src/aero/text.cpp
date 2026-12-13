@@ -1,3 +1,4 @@
+#include <QKeyEvent>
 #include "text.h"
 
 #include <QFrame>
@@ -53,6 +54,7 @@ QFrame *hairline(const char *color)
 LinkLabel::LinkLabel(const QString &text, QWidget *parent)
     : QLabel(text, parent)
 {
+    setFocusPolicy(Qt::StrongFocus);
     setCursor(Qt::PointingHandCursor);
     setColors(Palette::LinkText, Palette::LinkHover);
 }
@@ -60,7 +62,7 @@ LinkLabel::LinkLabel(const QString &text, QWidget *parent)
 void LinkLabel::setColors(const char *normal, const char *hover)
 {
     setStyleSheet(QStringLiteral("QLabel { color: %1; background: transparent; }"
-                                 "QLabel:hover { color: %2; }")
+                                 "QLabel:hover { color: %2; } QLabel:focus { border: 1px dotted %2; }")
                       .arg(QLatin1String(normal), QLatin1String(hover)));
 }
 
@@ -92,6 +94,17 @@ void LinkLabel::leaveEvent(QEvent *e)
     if (m_underlineOnHover)
         setUnderlined(false);
     QLabel::leaveEvent(e);
+}
+
+void LinkLabel::keyPressEvent(QKeyEvent *event)
+{
+    if (event->modifiers() == Qt::NoModifier && (event->key() == Qt::Key_Return
+        || event->key() == Qt::Key_Enter || event->key() == Qt::Key_Space)) {
+        if (!event->isAutoRepeat())
+            Q_EMIT clicked();
+        return;
+    }
+    QLabel::keyPressEvent(event);
 }
 
 void LinkLabel::mousePressEvent(QMouseEvent *e)

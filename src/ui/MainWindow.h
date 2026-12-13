@@ -339,9 +339,9 @@ private:
     // A search worker has already matched the term, including in file contents.
     void applySearchFilters(const SearchQuery &query, const QUrl &location, bool matchName);
 
-    // Shared by the search box and the search-again strip: picks Baloo for
-    // a contents search with an index to ask, the walking worker otherwise
-    void navigateToSearch(const QString &originalText, const QUrl &folder, bool contents);
+    // The search-again strip also offers explicit, index-only results.
+    void navigateToSearch(const QString &originalText, const QUrl &folder, bool contents,
+                          bool indexed = false);
 
     void setViewMode(Settings::ViewMode mode);
 

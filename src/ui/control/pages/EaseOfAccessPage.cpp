@@ -1,3 +1,4 @@
+#include <QPushButton>
 #include "ui/control/pages/EaseOfAccessPage.h"
 #include "ui/control/Commands.h"
 #include "ui/control/Commands.h"
@@ -51,8 +52,9 @@ void EaseOfAccessPage::addSettingLink(QVBoxLayout *into, const QString &iconName
     icon->setStyleSheet("background: transparent;");
     row->addWidget(icon, 0, Qt::AlignVCenter);
 
-    auto *link = Win7::link(text);
-    QObject::connect(link, &Aero::LinkLabel::clicked, this, [this, cmd]() {
+    auto *link = new QPushButton(text);
+    link->setFlat(true);
+    QObject::connect(link, &QPushButton::clicked, this, [this, cmd]() {
         launchDetached(this, cmd);
     });
     row->addWidget(link, 0, Qt::AlignVCenter);
@@ -110,8 +112,9 @@ EaseOfAccessPage::EaseOfAccessPage(QScrollArea *sidebar, QWidget *parent)
         icon->setStyleSheet("background: transparent;");
         tile->addWidget(icon, 0, Qt::AlignVCenter);
 
-        auto *link = Win7::link(text);
-        QObject::connect(link, &Aero::LinkLabel::clicked, this, [this, cmd]() {
+        auto *link = new QPushButton(text);
+        link->setFlat(true);
+        QObject::connect(link, &QPushButton::clicked, this, [this, cmd]() {
             launchDetached(this, cmd);
         });
         tile->addWidget(link, 0, Qt::AlignVCenter);
@@ -119,10 +122,10 @@ EaseOfAccessPage::EaseOfAccessPage(QScrollArea *sidebar, QWidget *parent)
         return tile;
     };
 
-    grid->addLayout(makeTile("zoom-in", "Start Magnifier", kMagnifier), 0, 0);
+    grid->addLayout(makeTile("zoom-in", tr("Start Magnifier"), { "kmag" }), 0, 0);
     grid->addLayout(makeTile("preferences-desktop-keyboard",
-                             "Start On-Screen Keyboard", kAccess), 0, 1);
-    grid->addLayout(makeTile("audio-volume-high", "Start Narrator", kAccess), 1, 0);
+                             tr("Start On-Screen Keyboard"), { "onboard" }), 0, 1);
+    grid->addLayout(makeTile("audio-volume-high", tr("Start Screen Reader"), { "orca" }), 1, 0);
     grid->addLayout(makeTile("preferences-desktop-theme",
                              "Set up High Contrast", kHighContrast), 1, 1);
     grid->setColumnStretch(0, 1);
@@ -135,8 +138,7 @@ EaseOfAccessPage::EaseOfAccessPage(QScrollArea *sidebar, QWidget *parent)
     addHeading("Explore all settings");
 
     auto *explore = Aero::label(
-        "When you select these settings, they will automatically start each time "
-        "you sign in.", 9, "#333333");
+        tr("Select a tool with Tab and press Space to open it. On Wayland, configure the virtual keyboard in System Settings if Onboard cannot type into an application."), 9, "#333333");
     explore->setWordWrap(true);
     contentV->addWidget(explore);
     contentV->addSpacing(12);

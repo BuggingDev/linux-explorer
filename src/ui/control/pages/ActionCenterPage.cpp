@@ -12,6 +12,8 @@
 #include <QFrame>
 #include <QFont>
 #include <QFile>
+#include <QDateTime>
+#include <QLocale>
 #include <QPushButton>
 #include <QStandardPaths>
 #include <QDBusConnection>
@@ -27,9 +29,8 @@ ActionCenterPage::AcInfo ActionCenterPage::gatherInfo()
 {
     AcInfo ac;
 
-    ac.firewallOn = readConfField(QStringLiteral("/etc/ufw/ufw.conf"),
-                                  QStringLiteral("ENABLED")).compare(
-                                      QStringLiteral("yes"), Qt::CaseInsensitive) == 0;
+    ac.firewallSetting = readConfField(QStringLiteral("/etc/ufw/ufw.conf"),
+                                       QStringLiteral("ENABLED")).trimmed().toLower();
 
     // "Spyware and unwanted software protection" maps to an on-demand scanner.
     // ClamAV is the ubiquitous Linux one; report it when its binary is present
@@ -51,9 +52,8 @@ ActionCenterPage::AcInfo ActionCenterPage::gatherInfo()
 QList<SidebarLink> ActionCenterPage::sidebarLinks()
 {
     return {
-        Nav::command("Change Action Center settings", kcm("kcm_notifications")),
-        Nav::command("Change User Account Control settings", kcm("kcm_users")),
-        Nav::command("View archived messages", kcm("kcm_notifications")),
+        Nav::command("Notification settings", kcm("kcm_notifications")),
+        Nav::command("User accounts", kcm("kcm_users")),
         Nav::to("View performance information", PageId::Performance),
     };
 }
@@ -75,8 +75,7 @@ using Win7::wrappedLabel;
 // Status row
 QWidget *ActionCenterPage::buildStatusRow(const QString &item,
                                           const QString &state,
-                                          const QString &description,
-                                          const QString &link)
+                                          const QString &description)
 {
     auto *row = new QWidget;
     row->setStyleSheet("background: transparent;");
@@ -107,12 +106,6 @@ QWidget *ActionCenterPage::buildStatusRow(const QString &item,
     auto *desc = wrappedLabel(description);
     desc->setContentsMargins(18, 0, 0, 0);
     column->addWidget(desc);
-
-    if (!link.isEmpty()) {
-        auto *linkLabel = wrappedLabel(link, /*link=*/true);
-        linkLabel->setContentsMargins(18, 0, 0, 0);
-        column->addWidget(linkLabel);
-    }
 
     return row;
 }
@@ -163,69 +156,18 @@ QWidget *ActionCenterPage::buildSection(const QString &title, bool expanded,
         chevron->setChecked(open);
     };
     applyState(expanded);
-    header->onClick = [applyState, open = expanded]() mutable {
-        open = !open;
-        applyState(open);
-    };
+    chevron->setAccessibleName(title);
+    chevron->setFocusPolicy(Qt::StrongFocus);
+    connect(chevron, &QToolButton::clicked, this, [rows, applyState] { applyState(rows->isHidden()); });
+    header->onClick = [rows, applyState] { applyState(rows->isHidden()); };
 
     return panel;
-}
-
-// Yellow "action needed" alert
-QWidget *ActionCenterPage::buildAlertBox(const QString &title,
-                                         const QString &description,
-                                         const QString &buttonText,
-                                         const QString &link)
-{
-    // Same ribbon-bar treatment as the Linux Update page's status box: a white
-    // box with a 20px yellow "action needed" stripe down the left edge (rather
-    // than a thin accent frame). No icon, matching the Windows backup box
-    auto *frame = new QFrame;
-    frame->setObjectName("acAlert");
-    frame->setMaximumWidth(620);
-    frame->setStyleSheet(
-        QStringLiteral("QFrame#acAlert {"
-        "  background: %1;"
-        "  border: 1px solid #CCCCCC;"
-        "  border-left: 20px solid #D4A800;"
-        "}"
-        "QFrame#acAlert QLabel { background: transparent; border: none; }")
-            .arg(QLatin1String(Aero::Palette::Surface)));
-
-    auto *innerH = new QHBoxLayout(frame);
-    innerH->setContentsMargins(12, 12, 12, 12);
-    innerH->setSpacing(12);
-
-    auto *textCol = new QVBoxLayout;
-    textCol->setContentsMargins(0, 0, 0, 0);
-    textCol->setSpacing(4);
-
-    auto *titleLabel = new QLabel(title);
-    {
-        Aero::setPointSize(titleLabel, 9);
-        Win7::setBold(titleLabel, true);
-    }
-    titleLabel->setStyleSheet(QStringLiteral("color: %1; background: transparent;")
-        .arg(QLatin1String(Aero::Palette::Text)));
-    textCol->addWidget(titleLabel);
-    textCol->addWidget(wrappedLabel(description));
-    if (!link.isEmpty())
-        textCol->addWidget(wrappedLabel(link, /*link=*/true));
-    innerH->addLayout(textCol, 1);
-
-    auto *button = new QPushButton(buttonText);
-    button->setCursor(Qt::PointingHandCursor);
-    button->setIcon(Aero::themeIcon({"preferences-system-backup", "document-save",
-                               "drive-harddisk"}));
-    innerH->addWidget(button, 0, Qt::AlignVCenter);
-
-    return frame;
 }
 
 // Bottom troubleshooting / recovery task
 QWidget *ActionCenterPage::buildBottomTask(
     std::initializer_list<const char *> iconNames,
-    const QString &title, const QString &description)
+    const QString &title, const QString &description, const QString &program)
 {
     auto *widget = new QWidget;
     widget->setStyleSheet("background: transparent;");
@@ -242,7 +184,10 @@ QWidget *ActionCenterPage::buildBottomTask(
     auto *col = new QVBoxLayout;
     col->setContentsMargins(0, 2, 0, 0);
     col->setSpacing(2);
-    col->addWidget(wrappedLabel(title, /*link=*/true));
+    auto *button = new QPushButton(title);
+    button->setFlat(true);
+    connect(button, &QPushButton::clicked, this, [this, program] { launchDetached(this, {program}); });
+    col->addWidget(button, 0, Qt::AlignLeft);
     col->addWidget(wrappedLabel(description));
     row->addLayout(col, 1);
 
@@ -266,96 +211,38 @@ ActionCenterPage::ActionCenterPage(QScrollArea *sidebar, QWidget *parent)
     contentV->addSpacing(8);
 
     auto *blurb = wrappedLabel(
-        "Action Center has detected one or more issues for you to review.");
+        tr("Last checked %1. Configuration and installed tools do not prove active protection.")
+            .arg(QLocale().toString(QDateTime::currentDateTime(), QLocale::ShortFormat)));
     contentV->addWidget(blurb);
     contentV->addSpacing(14);
 
-    // Security section
-    auto *securityRows = new QWidget;
-    securityRows->setStyleSheet("background: transparent;");
-    {
-        auto *column = new QVBoxLayout(securityRows);
-        column->setContentsMargins(0, 0, 0, 0);
-        column->setSpacing(14);
+    const QString unknown = QLocale().language() == QLocale::Turkish
+        ? QStringLiteral("Doğrulanamadı") : tr("Not verified");
+    auto *security = new QWidget;
+    auto *rows = new QVBoxLayout(security);
+    const auto firewall = info.firewallSetting == "yes" ? tr("Configured on")
+        : info.firewallSetting == "no" ? tr("Configured off") : unknown;
+    rows->addWidget(buildStatusRow(tr("Firewall configuration"), firewall,
+        tr("Source: /etc/ufw/ufw.conf (ENABLED). Active rules were not checked.")));
+    rows->addWidget(buildStatusRow(tr("On-demand scanner"),
+        info.avPresent ? tr("%1 installed").arg(info.avName) : unknown,
+        tr("Source: clamscan on PATH. Real-time scanning is not checked.")));
+    rows->addWidget(buildStatusRow(tr("Authorization service"),
+        info.uacOn ? tr("Registered") : unknown,
+        tr("Source: org.freedesktop.PolicyKit1 on the system bus.")));
+    rows->addWidget(buildStatusRow(tr("Internet security settings"), unknown,
+        tr("No system-wide browser policy provider is configured in Action Center.")));
+    contentV->addWidget(buildSection(tr("Security"), true, security));
 
-        // Each row's state and the sentence under it, which differ by whether
-        // the protection is on
-        QString firewallState = QStringLiteral("Off");
-        QString firewallText = Branding::brand("Linux Firewall (ufw) is turned off.");
-        if (info.firewallOn) {
-            firewallState = QStringLiteral("On");
-            firewallText = Branding::brand("Linux Firewall (ufw) is actively "
-                                           "protecting your computer.");
-        }
-
-        QString spywareState = QStringLiteral("Off");
-        QString spywareText = QStringLiteral("No antivirus program is installed.");
-        if (info.avPresent) {
-            spywareState = QStringLiteral("On");
-            spywareText = QStringLiteral("%1 reports that it is turned on.")
-                              .arg(info.avName);
-        }
-
-        QString uacState = QStringLiteral("Off");
-        QString uacText = QStringLiteral("polkit authentication is not available.");
-        if (info.uacOn) {
-            uacState = QStringLiteral("On");
-            uacText = QStringLiteral("polkit will prompt for authentication when "
-                                     "programs try to make administrative changes.");
-        }
-
-        column->addWidget(buildStatusRow("Network firewall", firewallState,
-                                         firewallText));
-        column->addWidget(buildStatusRow(
-            Branding::brand("Linux Update"), "On",
-            Branding::brand("Linux will automatically install updates as they "
-                            "become available.")));
-        column->addWidget(buildStatusRow(
-            "Spyware and unwanted software protection", spywareState,
-            spywareText, "View installed antivirus programs"));
-        column->addWidget(buildStatusRow(
-            "Internet security settings", "OK",
-            "All Internet security settings are set to their recommended "
-            "levels."));
-        column->addWidget(buildStatusRow("User Account Control", uacState, uacText,
-                                         "Change settings"));
-        column->addWidget(buildStatusRow(
-            "Network Access Protection", "Off",
-            "Network Access Protection Agent service is not running.",
-            "What is Network Access Protection?"));
-    }
-    contentV->addWidget(buildSection("Security", /*expanded=*/false,
-                                     securityRows));
-
-    // Maintenance section
-    auto *maintRows = new QWidget;
-    maintRows->setStyleSheet("background: transparent;");
-    {
-        auto *column = new QVBoxLayout(maintRows);
-        column->setContentsMargins(0, 0, 0, 0);
-        column->setSpacing(14);
-        column->addWidget(buildStatusRow(
-            "Check for solutions to problem reports", "Off",
-            "Problem reporting is turned off."));
-        column->addWidget(buildStatusRow(
-            "Backup", "Not set up",
-            "Your files are not being backed up."));
-        column->addWidget(buildStatusRow(
-            "Check for updates", "No action needed",
-            Branding::brand("Linux Update does not require any action.")));
-        column->addWidget(buildStatusRow(
-            "Troubleshooting: System Maintenance", "No action needed",
-            "The system is actively checking for maintenance problems."));
-    }
-    contentV->addWidget(buildSection("Maintenance", /*expanded=*/false,
-                                     maintRows));
-    contentV->addSpacing(14);
-
-    // The Set up backup alert box shows regardless of section state, as the
-    // Windows Action Center keeps outstanding "action needed" items visible
-    contentV->addWidget(buildAlertBox(
-        "Set up backup", "Your files are not being backed up.",
-        "Set up backup", "Turn off messages about Backup"));
+    auto *maintenance = new QWidget;
+    auto *checks = new QVBoxLayout(maintenance);
+    checks->addWidget(buildStatusRow(tr("Updates and automatic installation"), unknown,
+        tr("No package manager status was queried. Open Linux Update to check for updates.")));
+    checks->addWidget(buildStatusRow(tr("Backup"), unknown,
+        tr("No backup history provider is connected. Check the last successful backup in your backup tool.")));
+    checks->addWidget(buildStatusRow(tr("Problem reporting and maintenance"), unknown,
+        tr("No diagnostic service is connected to Action Center.")));
+    contentV->addWidget(buildSection(tr("Maintenance"), true, maintenance));
     contentV->addSpacing(24);
 
     // Bottom "If you don't see your problem listed"
@@ -369,10 +256,10 @@ ActionCenterPage::ActionCenterPage(QScrollArea *sidebar, QWidget *parent)
     bottomRow->setSpacing(40);
     bottomRow->addWidget(buildBottomTask(
         {"tools-report-bug", "system-run", "preferences-system"},
-        "Troubleshooting", "Find and fix problems"), 0, Qt::AlignTop);
+        tr("System logs"), tr("Inspect recent system messages"), QStringLiteral("ksystemlog")), 0, Qt::AlignTop);
     bottomRow->addWidget(buildBottomTask(
         {"document-revert", "chronometer", "system-reboot"},
-        "Recovery", "Restore your computer to an earlier time"), 0,
+        tr("Recovery"), tr("Open Timeshift snapshots"), QStringLiteral("timeshift-gtk")), 0,
         Qt::AlignTop);
     bottomRow->addStretch(1);
     contentV->addLayout(bottomRow);

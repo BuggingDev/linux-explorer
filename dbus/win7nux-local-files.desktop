@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Service
+Name=Local documents
+Name[tr]=Yerel belgeler
+X-KDE-ServiceTypes=Plasma/Runner
+X-KDE-PluginInfo-Name=win7nux-local-files
+X-KDE-PluginInfo-EnabledByDefault=true
+X-Plasma-API=DBus
+X-Plasma-DBusRunner-Service=org.win7nux.LocalFiles
+X-Plasma-DBusRunner-Path=/runner
+X-Plasma-Runner-Min-Letter-Count=3
+X-Plasma-Request-Actions-Once=true

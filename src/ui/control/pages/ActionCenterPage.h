@@ -18,8 +18,7 @@ namespace ControlPanel {
 // with the state ("On"/"Off"/"OK"/…) right-aligned. The rows that map to a real
 // Linux facility are filled from live state read the same cheap, root-free way
 // the other pages use (ufw config for the firewall, an antivirus binary probe,
-// the polkit authority for UAC); the remaining rows mirror Windows' wording with
-// plausible fixed values, as there is no Linux equivalent to query
+// the polkit authority for UAC). Missing evidence is shown explicitly.
 class ActionCenterPage : public QWidget {
     Q_OBJECT
 
@@ -33,8 +32,7 @@ public:
 private:
     // Live facts backing the Security rows, gathered once in the constructor
     struct AcInfo {
-        // Ufw.conf ENABLED=yes
-        bool    firewallOn = false;
+        QString firewallSetting;
         // An on-demand scanner (ClamAV) is installed
         bool    avPresent  = false;
         // Display name of that scanner
@@ -50,24 +48,15 @@ private:
     // with the chevron that shows/hides that body
     QWidget *buildSection(const QString &title, bool expanded, QWidget *rows);
 
-    // A single "item, state, description" row inside a section body. `link`,
-    // when non-empty, adds a blue task link under the description
     QWidget *buildStatusRow(const QString &item,
                             const QString &state,
-                            const QString &description,
-                            const QString &link = QString());
-
-    // The yellow-accent "action needed" alert (the Set up backup box), with a
-    // right-aligned push button and a blue link beneath
-    QWidget *buildAlertBox(const QString &title,
-                           const QString &description,
-                           const QString &buttonText,
-                           const QString &link);
+                            const QString &description);
 
     // The bottom "If you don't see your problem listed" icon + text pair
     QWidget *buildBottomTask(std::initializer_list<const char *> iconNames,
                              const QString &title,
-                             const QString &description);
+                             const QString &description,
+                             const QString &program);
 };
 
 } // namespace ControlPanel
