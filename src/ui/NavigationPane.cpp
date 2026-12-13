@@ -414,6 +414,8 @@ NavigationPane::NavigationPane(QWidget *parent)
     // ID scoped, a declaration only sheet matching everything and pulling every
     // descendant, scroll bars included, into the stylesheet engine
     m_tree->setObjectName("win7NavPane");
+    // Win7's navigation pane icons are 24px, not the 16px desktop default
+    m_tree->setIconSize(QSize(24, 24));
     m_tree->setStyleSheet(
         Aero::panelSheet(QStringLiteral("win7NavPane"), Aero::Palette::Surface,
                          Qt::RightEdge, Aero::Palette::PaneRule) +
@@ -626,7 +628,12 @@ void NavigationPane::addEntry(QTreeWidgetItem *group, const QModelIndex &placeIn
         item->setText(0, tr("Recent Places"));
     else
         item->setText(0, Branding::displayName(url, DriveLabel::forPlace(m_places, placeIndex)));
-    item->setIcon(0, m_places->icon(placeIndex));
+    // Local places wear Win7's folder icons like the tree below them;
+    // the places model's own icons are the monochrome desktop set
+    if (url.isLocalFile())
+        item->setIcon(0, FolderIcons::folder(url, KIO::iconNameForUrl(url)));
+    else
+        item->setIcon(0, m_places->icon(placeIndex));
     item->setData(0, Qt::UserRole, url);
     item->setData(0, kPlaceRowRole, placeIndex.row());
     if (group == m_favorites
