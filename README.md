@@ -1,14 +1,14 @@
-<div align="center">
+# linux-explorer
 
-  # linux-explorer
-  <i>Windows 7's Explorer and Control Panel, on Linux</i>
+[![Türkçe](https://img.shields.io/badge/T%C3%BCrk%C3%A7e-c62828?style=for-the-badge)](README.tr.md)
 
-  <p>
-    This is Windows 7's Explorer rebuilt for Linux with Qt6 and KDE Frameworks. The Aero look comes from <a href="https://gitgud.io/atmk/libaero-qt">libAeroQt</a>, and all the actual file work (copying, moving, the trash and so on) is done by KDE's <a href="https://invent.kde.org/frameworks/kio">KIO</a>, the same thing Dolphin uses. The Control Panel is in here too, and just like on Windows 7 it opens inside an Explorer window. It looks best with <a href="https://github.com/aeroshell-desktop/aerothemeplasma">AeroThemePlasma</a>.
-  </p>
+**Windows 7 Explorer and Control Panel for Linux**
 
-</div>
-<br>
+This project recreates Windows 7 Explorer with Qt 6 and KDE Frameworks.
+[libAeroQt](https://gitgud.io/atmk/libaero-qt) provides the Aero interface.
+[KIO](https://invent.kde.org/frameworks/kio) handles file operations such as copying,
+moving and sending files to the trash. Control Panel opens inside Explorer.
+For the full desktop theme, use [AeroThemePlasma](https://github.com/aeroshell-desktop/aerothemeplasma).
 
 ## About this fork
 
