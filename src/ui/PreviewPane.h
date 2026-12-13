@@ -7,7 +7,8 @@
 #include <KFileItem>
 
 class QLabel;
-namespace KIO { class PreviewJob; }
+class KJob;
+class QPlainTextEdit;
 
 // Win7's preview pane, whose rendering is the desktop's own, so anything it can
 // preview appears here, falling back to the item's icon where it cannot
@@ -35,5 +36,6 @@ private:
     // So a job landing after the selection moved on can be discarded
     QUrl m_pending;
 
-    QPointer<KIO::PreviewJob> m_job;
+    QPlainTextEdit *m_text = nullptr;
+    QPointer<KJob> m_job;
 };

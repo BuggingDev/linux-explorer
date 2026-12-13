@@ -310,21 +310,21 @@ void addDefaultFavorites(KFilePlacesModel *places)
 
 // On a worker thread, since a folder on an unresponsive mount can take seconds
 // to list and on the main thread that freezes the whole window
-QList<QUrl> scanSubdirectories(const QUrl &url)
+QList<QUrl> scanSubdirectories(const QUrl &url, bool showHidden)
 {
     QList<QUrl> children;
     if (!url.isLocalFile())
         return children;
 
     QDir dir(url.toLocalFile());
-    dir.setFilter(QDir::Dirs | QDir::NoDotAndDotDot);
+    dir.setFilter(QDir::Dirs | QDir::NoDotAndDotDot | (showHidden ? QDir::Hidden : QDir::Filters{}));
     dir.setSorting(QDir::Name | QDir::LocaleAware | QDir::IgnoreCase);
 
     const QFileInfoList entries = dir.entryInfoList();
     children.reserve(entries.size());
     for (const QFileInfo &entry : entries) {
         // Agreeing with the file list about what friendly mode hides
-        if (Branding::isSystemFolder(entry.absoluteFilePath()))
+        if (!showHidden && Branding::isSystemFolder(entry.absoluteFilePath()))
             continue;
         children.append(QUrl::fromLocalFile(entry.absoluteFilePath()));
     }
@@ -366,8 +366,10 @@ NavigationPane::NavigationPane(QWidget *parent)
     , m_expandSaveTimer(new QTimer(this))
 {
     // The branches left open last time, reopened by the first rebuild
-    m_expanded = QSet<QUrl>(Settings::expandedNavFolders().cbegin(),
-                            Settings::expandedNavFolders().cend());
+    const auto saved = Settings::expandedNavFolders();
+    m_expanded = QSet<QUrl>(saved.cbegin(), saved.cend());
+    m_savedExpanded = m_expanded;
+    m_showHidden = Settings::showHiddenFiles();
     m_expandSaveTimer->setSingleShot(true);
     m_expandSaveTimer->setInterval(400);
     connect(m_expandSaveTimer, &QTimer::timeout, this, &NavigationPane::saveExpanded);
@@ -523,7 +525,15 @@ void NavigationPane::saveExpanded()
 {
     if (m_expandSaveTimer)
         m_expandSaveTimer->stop();
-    Settings::setExpandedNavFolders(QList<QUrl>(m_expanded.cbegin(), m_expanded.cend()));
+    if (m_savedExpanded == m_expanded)
+        return;
+    // Merge this window's changes with edits already saved by other windows.
+    const auto saved = Settings::expandedNavFolders();
+    QSet<QUrl> merged(saved.cbegin(), saved.cend());
+    merged.subtract(m_savedExpanded - m_expanded);
+    merged.unite(m_expanded - m_savedExpanded);
+    Settings::setExpandedNavFolders(merged.values());
+    m_savedExpanded = m_expanded;
 }
 
 void NavigationPane::refresh()
@@ -749,6 +759,15 @@ void NavigationPane::addPlaceholderIfExpandable(QTreeWidgetItem *item, const QUr
     addPlaceholder(item);
 }
 
+void NavigationPane::setShowHiddenFiles(bool show)
+{
+    if (show == m_showHidden)
+        return;
+    m_showHidden = show;
+    m_placesSignature.clear();
+    rebuild();
+}
+
 void NavigationPane::populateChildren(QTreeWidgetItem *item)
 {
     // Nothing to do unless the only child is the stand in
@@ -765,13 +784,16 @@ void NavigationPane::populateChildren(QTreeWidgetItem *item)
     // so the result is matched back up by location
     auto *watcher = new QFutureWatcher<QList<QUrl>>(this);
     connect(watcher, &QFutureWatcher<QList<QUrl>>::finished, this,
-            [this, watcher, url] {
+            [this, watcher, url, hidden = m_showHidden] {
         const QList<QUrl> children = watcher->result();
         watcher->deleteLater();
         m_scanning.remove(url);
-        applyChildren(url, children);
+        if (hidden == m_showHidden)
+            applyChildren(url, children);
+        else if (auto *item = itemForUrl(url); item && item->isExpanded())
+            populateChildren(item);
     });
-    watcher->setFuture(QtConcurrent::run(scanSubdirectories, url));
+    watcher->setFuture(QtConcurrent::run(scanSubdirectories, url, m_showHidden));
 }
 
 void NavigationPane::applyChildren(const QUrl &url, const QList<QUrl> &children)
@@ -1396,9 +1418,7 @@ void NavigationPane::showContextMenu(const QPoint &pos)
         menu.addSeparator();
     }
 
-    QAction *showHidden = menu.addAction(tr("Show hidden places"));
-    showHidden->setCheckable(true);
-    showHidden->setChecked(false);
+    QAction *showHidden = menu.addAction(tr("Unhide all places"));
     connect(showHidden, &QAction::triggered, this, [this] {
         // Unhides everything at once, as Win7's own restore does
         for (int row = 0; row < m_places->rowCount(); ++row) {

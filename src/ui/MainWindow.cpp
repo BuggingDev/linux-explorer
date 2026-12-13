@@ -68,7 +68,9 @@
 #include <QDBusConnectionInterface>
 #include <QDBusInterface>
 #include <QDBusReply>
-#include <QEventLoop>
+#include <optional>
+#include <QFutureWatcher>
+#include <QtConcurrentRun>
 #include <QDataStream>
 #include <QDir>
 #include <QDrag>
@@ -1218,7 +1220,8 @@ void MainWindow::buildActions()
     m_actUndo = windowAction(tr("Undo"), [this] {
         // With a text field holding the keyboard, Ctrl+Z undoes the text
         // there; the event filter answers it instead of this action.
-        if (qobject_cast<QLineEdit *>(QApplication::focusWidget()))
+        if (qobject_cast<QLineEdit *>(QApplication::focusWidget())
+            || qobject_cast<QPlainTextEdit *>(QApplication::focusWidget()))
             return;
         KIO::FileUndoManager::self()->uiInterface()->setParentWidget(this);
         FileOps::undo();
@@ -1229,7 +1232,8 @@ void MainWindow::buildActions()
     // Window wide like Undo, since the two are one pair: Ctrl+Y and
     // Ctrl+Shift+Z, with the same text-field guard as Undo.
     m_actRedo = windowAction(tr("Redo"), [this, manager] {
-        if (qobject_cast<QLineEdit *>(QApplication::focusWidget()))
+        if (qobject_cast<QLineEdit *>(QApplication::focusWidget())
+            || qobject_cast<QPlainTextEdit *>(QApplication::focusWidget()))
             return;
         manager->uiInterface()->setParentWidget(this);
         manager->redo();
@@ -1320,6 +1324,7 @@ void MainWindow::buildActions()
 
     m_actShowHidden = windowAction(tr("Show hidden files"), [this](bool on) {
         m_model->setShowHiddenFiles(on);
+        m_places->setShowHiddenFiles(on);
     }, QKeySequence(Qt::CTRL | Qt::Key_H));
     m_actShowHidden->setCheckable(true);
     m_actShowHidden->setChecked(Settings::showHiddenFiles());
@@ -1475,6 +1480,7 @@ void MainWindow::buildMenuBar()
     edit->addAction(m_actCut);
     edit->addAction(m_actCopy);
     edit->addAction(m_actPaste);
+    edit->addAction(tr("Interrupted transfers..."), this, [this] { FileOps::recoverTransfers(this); });
     edit->addAction(m_actCopyPath);
     edit->addSeparator();
     edit->addAction(m_actSelectAll);
@@ -2628,37 +2634,52 @@ void MainWindow::showCrumbMenu(QLabel *arrow)
         if (showHidden)
             filters |= QDir::Hidden;
 
-        QDir dir(parent.toLocalFile());
-        dir.setFilter(filters);
-        dir.setSorting(QDir::Name | QDir::LocaleAware | QDir::IgnoreCase);
-
-        const QIcon folderIcon = FolderIcons::folder();
-        const QFileInfoList entries = dir.entryInfoList();
-        const QString here = QDir::cleanPath(currentUrl().toLocalFile());
-        int looked = 0;
-        for (const QFileInfo &entry : entries) {
-            if (looked >= kMaxCrumbMenuEntries)
-                break;
-            ++looked;
-
-            const QString path = entry.absoluteFilePath();
-            if (Branding::isSystemFolder(path) && !showHidden)
-                continue;
-
-            const QUrl url = QUrl::fromLocalFile(path);
-            const QString label = Branding::displayName(url, entry.fileName());
-            QAction *action = menu.addAction(folderIcon, label, this,
-                                             [this, url] { navigateTo(url); });
-
-            // Ticked when this is the folder on show or one of its ancestors,
-            // a whole segment at a time, since a bare prefix would tick a
-            // folder whenever you were anywhere under a longer name
-            const QString candidate = QDir::cleanPath(path);
-            const bool onCurrentPath = here == candidate
-                || here.startsWith(candidate + QLatin1Char('/'));
-            action->setCheckable(true);
-            action->setChecked(onCurrentPath);
-        }
+        auto *popup = new QMenu(this);
+        popup->setAttribute(Qt::WA_DeleteOnClose);
+        popup->addAction(tr("Loading..."))->setEnabled(false);
+        auto *watcher = new QFutureWatcher<QFileInfoList>(popup);
+        connect(watcher, &QFutureWatcher<QFileInfoList>::finished, popup, [this, popup, watcher] {
+            const auto entries = watcher->result();
+            watcher->deleteLater();
+            popup->clear();
+            const QString here = QDir::cleanPath(currentUrl().toLocalFile());
+            const QIcon icon = FolderIcons::folder();
+            const auto fill = [this, entries, here, icon](auto self, QMenu *page, int offset) -> void {
+                const int end = std::min(offset + kMaxCrumbMenuEntries, int(entries.size()));
+                for (int i = offset; i < end; ++i) {
+                    const auto &entry = entries.at(i);
+                    const QString path = entry.absoluteFilePath();
+                    const QUrl url = QUrl::fromLocalFile(path);
+                    QString label = Branding::displayName(url, entry.fileName());
+                    label.replace(QLatin1Char('&'), QStringLiteral("&&"));
+                    auto *action = page->addAction(icon, label, this, [this, url] { navigateTo(url); });
+                    // Match complete path segments, including ancestors.
+                    action->setCheckable(true);
+                    action->setChecked(here == path || here.startsWith(path + QLatin1Char('/')));
+                }
+                if (end < entries.size()) {
+                    auto *more = page->addMenu(tr("More folders..."));
+                    connect(more, &QMenu::aboutToShow, more, [self, more, end] {
+                        self(self, more, end);
+                    }, Qt::SingleShotConnection);
+                }
+            };
+            fill(fill, popup, 0);
+            if (entries.isEmpty())
+                popup->addAction(tr("No folders available"))->setEnabled(false);
+            popup->adjustSize();
+        });
+        popup->popup(arrow->mapToGlobal(QPoint(0, arrow->height())));
+        watcher->setFuture(QtConcurrent::run([parent, filters, showHidden] {
+            QDir dir(parent.toLocalFile());
+            auto entries = dir.entryInfoList(filters, QDir::Name | QDir::LocaleAware | QDir::IgnoreCase);
+            if (!showHidden)
+                entries.removeIf([](const QFileInfo &entry) {
+                    return Branding::isSystemFolder(entry.absoluteFilePath());
+                });
+            return entries;
+        }));
+        return;
     }
 
     if (menu.isEmpty())
@@ -4169,6 +4190,8 @@ MainWindow::TabState MainWindow::currentTabState() const
     state.history = m_history;
     state.historyIndex = m_historyIndex;
     state.positions = m_positions;
+    if (!isControlPanelView())
+        state.mode = currentViewMode();
     if (!isComputerView() && !isControlPanelView())
         state.positions.insert(m_historyIndex, currentPosition());
     return state;
@@ -4192,7 +4215,14 @@ void MainWindow::restoreTab(const TabState &state)
     updateNavButtons();
 
     m_positions = state.positions;
+    const auto mode = state.mode;
     showLocation(currentUrl());
+    if (mode && !isControlPanelView()) {
+        if (isComputerView())
+            m_computerView->setViewMode(*mode);
+        else
+            m_fileView->setViewMode(*mode);
+    }
 }
 
 void MainWindow::switchToTab(int index)
@@ -4480,165 +4510,6 @@ QPixmap MainWindow::tabDragPixmap(const QUrl &url, const QString &label)
     return pixmap;
 }
 
-namespace {
-
-// The state of the queries a tab drag makes of KWin by script — where
-// this window stands, and where the pointer stands — each answered
-// back into this process over D-Bus while a nested event loop waits
-// for it: a blocking call would deadlock against the script's own
-// call back
-struct DropAnchor {
-    QEventLoop *loop = nullptr;
-    QString token;
-    QPoint point;
-    bool ready = false;
-    bool registered = false;
-    bool unavailable = false;
-    qint64 unavailableSince = 0;
-    int failures = 0;
-};
-DropAnchor s_dropAnchor;
-
-} // namespace
-
-DropAnchorAdaptor::DropAnchorAdaptor(QObject *parent)
-    : QDBusAbstractAdaptor(parent)
-{
-}
-
-void DropAnchorAdaptor::report(const QString &token, const QString &xy)
-{
-    if (token != s_dropAnchor.token)
-        return;
-    const int comma = xy.indexOf(QLatin1Char(','));
-    if (comma < 0)
-        return;
-    s_dropAnchor.point = QPoint(xy.left(comma).toInt(), xy.mid(comma + 1).toInt());
-    s_dropAnchor.ready = true;
-    if (s_dropAnchor.loop)
-        s_dropAnchor.loop->quit();
-}
-
-namespace {
-
-void ensureDropAnchorRegistered(QDBusConnection &bus)
-{
-    if (s_dropAnchor.registered)
-        return;
-    bus.registerService(QStringLiteral("org.explorer.DropAnchor"));
-    auto *owner = new QObject(qApp);
-    new DropAnchorAdaptor(owner);
-    bus.registerObject(QStringLiteral("/DropAnchor"), owner);
-    s_dropAnchor.registered = true;
-}
-
-// Runs one KWin script body reporting a point back over D-Bus (the body
-// calls the DropAnchorAdaptor with "@TOKEN@" as its token), waiting for
-// the answer in a nested event loop
-std::optional<QPoint> queryPointViaScript(const QString &body)
-{
-    DropAnchor &anchor = s_dropAnchor;
-    // Given up on for a while after repeated failures, but tried again
-    // later: a transiently unreachable compositor must not degrade
-    // every drop until the process happens to restart
-    if (anchor.unavailable) {
-        if (QDateTime::currentMSecsSinceEpoch() - anchor.unavailableSince < 10000)
-            return std::nullopt;
-        anchor.unavailable = false;
-        anchor.failures = 0;
-    }
-
-    QDBusConnection bus = QDBusConnection::sessionBus();
-    if (!bus.isConnected()
-        || !bus.interface()->isServiceRegistered(QStringLiteral("org.kde.KWin"))) {
-        anchor.unavailable = true;
-        anchor.unavailableSince = QDateTime::currentMSecsSinceEpoch();
-        return std::nullopt;
-    }
-    ensureDropAnchorRegistered(bus);
-
-    const QString token = QStringLiteral("%1-%2")
-                              .arg(QCoreApplication::applicationPid())
-                              .arg(QDateTime::currentMSecsSinceEpoch());
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
-    QDir().mkpath(dir);
-    const QString pluginName = QStringLiteral("explorer-drop-anchor-%1").arg(token);
-    const QString filePath = QStringLiteral("%1/%2.js").arg(dir, pluginName);
-    const QString script = QString(body)
-                               .replace(QStringLiteral("@TOKEN@"), token)
-                               .replace(QStringLiteral("@PID@"),
-                                        QString::number(QCoreApplication::applicationPid()));
-    QFile file(filePath);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
-        return std::nullopt;
-    file.write(script.toUtf8());
-    file.close();
-
-    QDBusInterface kwin(QStringLiteral("org.kde.KWin"),
-                        QStringLiteral("/Scripting"),
-                        QStringLiteral("org.kde.kwin.Scripting"), bus);
-    anchor.token = token;
-    anchor.ready = false;
-    anchor.point = {};
-    // Not blocking: the script calls back into this process, which a
-    // blocked call would keep from ever answering
-    kwin.callWithArgumentList(QDBus::NoBlock, QStringLiteral("loadScript"),
-                              {filePath, pluginName});
-    kwin.callWithArgumentList(QDBus::NoBlock, QStringLiteral("start"), {});
-    QEventLoop loop;
-    anchor.loop = &loop;
-    QTimer::singleShot(350, &loop, &QEventLoop::quit);
-    loop.exec();
-    anchor.loop = nullptr;
-
-    kwin.callWithArgumentList(QDBus::NoBlock, QStringLiteral("unloadScript"),
-                              {pluginName});
-    QFile::remove(filePath);
-
-    if (!anchor.ready) {
-        if (++anchor.failures >= 2) {
-            anchor.unavailable = true;
-            anchor.unavailableSince = QDateTime::currentMSecsSinceEpoch();
-        }
-        qWarning() << "drop-anchor: no answer from KWin, the drop place will be off";
-        return std::nullopt;
-    }
-    anchor.failures = 0;
-    return anchor.point;
-}
-
-} // namespace
-
-std::optional<QPoint> MainWindow::globalClientOrigin()
-{
-    // The window being torn from is the active one: the press on its tab
-    // activated it, and nothing has taken the focus since
-    return queryPointViaScript(QStringLiteral(
-        "try {"
-        "  var w = workspace.activeWindow;"
-        "  if (w && w.pid == @PID@) {"
-        "    callDBus(\"org.explorer.DropAnchor\", \"/DropAnchor\","
-        "             \"org.explorer.DropAnchor\", \"report\", \"@TOKEN@\","
-        "             w.clientGeometry.x + \",\" + w.clientGeometry.y);"
-        "  }"
-        "} catch (e) {}"));
-}
-
-std::optional<QPoint> MainWindow::globalCursorPos()
-{
-    // Where the pointer stands globally, asked a moment after the button
-    // came up: a drag's own cursor position stops following once the
-    // pointer leaves this window's surface, so a tab let go on the
-    // desktop is put where the pointer was left, not where it was last
-    // seen over this window
-    return queryPointViaScript(QStringLiteral(
-        "try {"
-        "  callDBus(\"org.explorer.DropAnchor\", \"/DropAnchor\","
-        "           \"org.explorer.DropAnchor\", \"report\", \"@TOKEN@\","
-        "           workspace.cursorPos.x + \",\" + workspace.cursorPos.y);"
-        "} catch (e) {}"));
-}
-
 void MainWindow::tearOffTab(int index, const QPoint &grab)
 {
     if (index < 0 || index >= m_tabs.size())
@@ -4663,15 +4534,6 @@ void MainWindow::tearOffTab(int index, const QPoint &grab)
     // the client's top put the window off by its actual distance down
     // from it (the menu bar's height, when shown, included)
     const QPoint stripOrigin = m_tabStrip->mapTo(this, QPoint(0, 0));
-    // And where this window stands on the desktop, asked of the
-    // compositor now, while it is still the active window: the cursor
-    // position a drag leaves behind is relative to this window, so a
-    // tab let go elsewhere can only be put back under the pointer with
-    // this known — guessing it put the new window off by exactly where
-    // this one stands
-    std::optional<QPoint> clientOrigin;
-    if (QGuiApplication::platformName().startsWith(QLatin1String("wayland")))
-        clientOrigin = globalClientOrigin();
     const bool loneTab = m_tabs.size() == 1;
     TabState state;
     if (loneTab) {
@@ -4716,17 +4578,17 @@ void MainWindow::tearOffTab(int index, const QPoint &grab)
     // that ended it has finished being applied (see finishTearOff)
     QTimer::singleShot(0, this,
                        [this, self, state, originalIndex, loneTab, stripOrigin,
-                        clientOrigin, grab] {
+                        grab] {
         if (self)
             finishTearOff(state, originalIndex, loneTab, stripOrigin,
-                          clientOrigin, grab);
+                          grab);
     });
 
 }
 
 void MainWindow::finishTearOff(const TabState &state, int originalIndex, bool loneTab,
                                const QPoint &stripOrigin,
-                               const std::optional<QPoint> &clientOrigin, const QPoint &grab)
+                               const QPoint &grab)
 {
     // Esc ends a drag without the button coming up, and the drag takes
     // the press for itself before any filter here can see it: the tab
@@ -4788,28 +4650,13 @@ void MainWindow::finishTearOff(const TabState &state, int originalIndex, bool lo
         const bool wayland = QGuiApplication::platformName()
                                  .startsWith(QLatin1String("wayland"));
         QPoint dropPos = QCursor::pos();
-        // Under Wayland that position is relative to this window, the
-        // surface the drag grabs, and it stops following once the
-        // pointer leaves that surface, so over the desktop it is frozen
-        // where it was last seen over this window. The compositor is
-        // therefore asked where the pointer stands now, a moment after
-        // the button came up — where it was let go, desktop included —
-        // with this window's own corner, asked at the drag's start,
-        // covering the cursor position's own terms if that answer does
-        // not come
-        if (wayland) {
-            if (clientOrigin)
-                dropPos += *clientOrigin;
-            if (const std::optional<QPoint> cursor = globalCursorPos())
-                dropPos = *cursor;
-        }
         const QPoint clientGrab = stripOrigin + QPoint(6 + grab.x(), grab.y());
         if (!wayland)
             window->setGeometry(QRect(dropPos - clientGrab, size));
         else
             // Registered before the window maps, so its windowAdded is
             // the new window's alone, never a same-captioned elder's
-            placeWindowAtDrop(window, dropPos, clientGrab);
+            placeWindowAtDrop(window, clientGrab);
         if (!wayland) {
             window->show();
             window->raise();
@@ -4833,8 +4680,7 @@ void MainWindow::finishTearOff(const TabState &state, int originalIndex, bool lo
     }
 }
 
-void MainWindow::placeWindowAtDrop(MainWindow *window, const QPoint &dropPos,
-                                   const QPoint &grab)
+void MainWindow::placeWindowAtDrop(MainWindow *window, const QPoint &grab)
 {
     // Wayland clients cannot place themselves, so the compositor is asked
     // afterwards: a KWin script puts the window's client corner where the
@@ -4844,7 +4690,7 @@ void MainWindow::placeWindowAtDrop(MainWindow *window, const QPoint &dropPos,
     // guess at it (the measured drag offset is for carried windows, whose
     // frames the compositor counts differently) can put the window off
     // by the decoration's height, as a fixed offset did
-    const QPoint clientPos = dropPos - grab;
+    // Capture the global pointer in the compositor before the new window maps.
     const QString captionJson = QString::fromUtf8(
         QJsonDocument(QJsonArray{window->windowTitle()}).toJson(QJsonDocument::Compact));
     const QString quotedCaption = captionJson.mid(1, captionJson.size() - 2);
@@ -4862,12 +4708,13 @@ void MainWindow::placeWindowAtDrop(MainWindow *window, const QPoint &dropPos,
     const QString script = QStringLiteral(
                                "var done = false;"
                                "var seen = {};"
+                               "var drop = workspace.cursorPos;"
                                "function place(w, isNew) {"
                                "  if (done || !w || w.pid !== %1 || w.caption !== %2) return;"
                                "  if (!isNew && seen[String(w.internalId)]) return;"
                                "  var cg = w.clientGeometry, fg = w.frameGeometry;"
-                               "  w.frameGeometry = {x: %3 - (cg.x - fg.x),"
-                               "                   y: %4 - (cg.y - fg.y),"
+                               "  w.frameGeometry = {x: drop.x - %3 - (cg.x - fg.x),"
+                               "                   y: drop.y - %4 - (cg.y - fg.y),"
                                "                   width: fg.width, height: fg.height};"
                                "  done = true;"
                                "}"
@@ -4877,8 +4724,8 @@ void MainWindow::placeWindowAtDrop(MainWindow *window, const QPoint &dropPos,
                                "for (var j = 0; j < ws0.length; j++) place(ws0[j], false);")
                                .arg(QCoreApplication::applicationPid())
                                .arg(quotedCaption)
-                               .arg(clientPos.x())
-                               .arg(clientPos.y());
+                               .arg(grab.x())
+                               .arg(grab.y());
 
     QFile file(filePath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
@@ -4894,16 +4741,9 @@ void MainWindow::placeWindowAtDrop(MainWindow *window, const QPoint &dropPos,
         QFile::remove(filePath);
         return;
     }
-    // Blocking, so the listener is registered before the caller shows the
-    // window this is called for and its arrival is the one caught
-    const QDBusMessage loaded = kwin.callWithArgumentList(
-        QDBus::Block, QStringLiteral("loadScript"), {filePath, pluginName});
-    if (loaded.type() == QDBusMessage::ErrorMessage || loaded.arguments().isEmpty()
-        || loaded.arguments().first().toInt() < 0) {
-        QFile::remove(filePath);
-        return;
-    }
-    kwin.callWithArgumentList(QDBus::Block, QStringLiteral("start"), {});
+    // The session bus preserves message order on this connection.
+    kwin.callWithArgumentList(QDBus::NoBlock, QStringLiteral("loadScript"), {filePath, pluginName});
+    kwin.callWithArgumentList(QDBus::NoBlock, QStringLiteral("start"), {});
     QTimer::singleShot(900, [filePath, pluginName] {
         QDBusInterface kwin(QStringLiteral("org.kde.KWin"),
                             QStringLiteral("/Scripting"),
@@ -5306,6 +5146,7 @@ void MainWindow::showOptionsDialog(OptionsDialog::Tab tab)
 void MainWindow::applyOptions()
 {
     m_model->setShowHiddenFiles(Settings::showHiddenFiles());
+    m_places->setShowHiddenFiles(Settings::showHiddenFiles());
     m_model->refreshDisplayNames();
     m_fileView->setCheckBoxesVisible(Settings::useCheckBoxes());
     m_fileView->setSingleClickToOpen(Settings::singleClickToOpen());

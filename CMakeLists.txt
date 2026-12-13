@@ -193,7 +193,7 @@ if(BUILD_TESTING)
     add_test(NAME explorer-ui COMMAND explorer-ui-test)
     set_tests_properties(explorer-ui PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 15)
 
-    add_executable(properties-dialog-test tests/PropertiesDialogTest.cpp
+    add_executable(properties-dialog-test tests/PropertiesDialogTest.cpp src/ui/PreviewPane.cpp
         src/ui/PropertiesDialog.cpp src/ui/DiskUsageDialog.cpp src/ui/MessageBoxes.cpp
         src/ui/FileProgressDialog.cpp src/ui/DetailsPane.cpp src/ui/AccessDialogs.cpp
         src/model/DriveLabel.cpp src/model/FileOps.cpp src/data/Settings.cpp

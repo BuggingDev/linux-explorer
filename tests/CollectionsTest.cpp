@@ -23,6 +23,9 @@ int main(int argc, char **argv)
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
 
+    const QList<QUrl> expanded{QUrl::fromLocalFile(dir.path()), QUrl::fromLocalFile(dir.filePath("folder"))};
+    Settings::setExpandedNavFolders(expanded);
+    check(Settings::expandedNavFolders() == expanded, "saved navigation branches");
     check(!Settings::openOnHome(), "Computer remains the default");
     check(Locations::isCollection(Locations::home()) && Locations::isCollection(Locations::gallery())
           && !Locations::isCollection(Locations::computer()), "virtual locations");

@@ -18,6 +18,7 @@ class QWidget;
 namespace FileOps {
 
 // The window parents KIO's progress and conflict dialogs
+void recoverTransfers(QWidget *window);
 void copy(const QList<QUrl> &sources, const QUrl &destination, QWidget *window);
 void move(const QList<QUrl> &sources, const QUrl &destination, QWidget *window);
 

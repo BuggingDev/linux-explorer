@@ -27,6 +27,9 @@
 #include <QComboBox>
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
+#include <QFileDialog>
+#include "SnapshotPath.h"
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -306,7 +309,6 @@ QStringList extractDetailRows(const QString &path, const QString &mime)
     KFileMetaData::ExtractorCollection collection;
     for (KFileMetaData::Extractor *extractor : collection.fetchExtractors(mime)) {
         extractor->extract(&result);
-        delete extractor;
     }
 
     const KFileMetaData::PropertyMultiMap properties = result.properties();
@@ -393,27 +395,33 @@ QStringList snapshotVersionRows(const QString &itemPath)
 {
     QStringList rows;
     if (QStandardPaths::findExecutable(QStringLiteral("snapper")).isEmpty())
-        return rows;
+        return {QObject::tr("Snapper is not installed.")};
 
-    const auto run = [](const QStringList &arguments) {
+    bool failed = false;
+    QElapsedTimer timer;
+    timer.start();
+    const auto run = [&failed, &timer](const QStringList &arguments) {
         QProcess process;
         process.start(QStringLiteral("snapper"), arguments);
-        if (!process.waitForStarted(3000) || !process.waitForFinished(10000))
+        if (!process.waitForStarted(1500)
+            || !process.waitForFinished(int(std::max<qint64>(0, 10000 - timer.elapsed())))
+            || process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+            failed = true;
             return QString();
+        }
         return QString::fromUtf8(process.readAllStandardOutput());
     };
 
-    QStringList configs;
-    for (const QString &line : run({QStringLiteral("list-configs")}).split(QLatin1Char('\n'))) {
-        const QString name = line.trimmed();
-        const bool dashesOnly = std::all_of(name.cbegin(), name.cend(),
-                                            [](QChar c) { return c == QLatin1Char('-'); });
-        if (name.isEmpty() || name == QLatin1String("Config") || dashesOnly)
-            continue;
-        configs << name.split(QLatin1Char(' '), Qt::SkipEmptyParts).first();
-    }
-
+    // Read the config names directly. Formatted command output is localized.
+    const QDir directory(QStringLiteral("/etc/snapper/configs"));
+    if (!directory.isReadable())
+        return {QObject::tr("Cannot read Snapper configurations.")};
+    const QStringList configs = directory.entryList(QDir::Files | QDir::NoSymLinks);
     for (const QString &config : configs) {
+        if (timer.elapsed() >= 10000) {
+            failed = true;
+            break;
+        }
         QString subvolume;
         QFile configFile(QStringLiteral("/etc/snapper/configs/%1").arg(config));
         if (configFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -424,10 +432,12 @@ QStringList snapshotVersionRows(const QString &itemPath)
                     subvolume = line.mid(10).trimmed().remove(QLatin1Char('"'));
             }
         }
-        if (subvolume.isEmpty())
-            subvolume = QStringLiteral("/");
-
-        const QString relative = QDir::cleanPath(itemPath).mid(QDir::cleanPath(subvolume).length());
+        if (!QDir::isAbsolutePath(subvolume)) {
+            failed = true;
+            continue;
+        }
+        if (snapshotItemPath(subvolume, itemPath, 1).isEmpty())
+            continue;
         const QString output = run({QStringLiteral("-c"), config,
                                     QStringLiteral("list")});
         for (const QString &rawLine : output.split(QLatin1Char('\n'))) {
@@ -436,22 +446,19 @@ QStringList snapshotVersionRows(const QString &itemPath)
             if (fields.isEmpty())
                 continue;
             bool numeric = false;
-            const int number = fields.first().toInt(&numeric);
+            const int number = fields.first().section(QLatin1Char('|'), 0, 0).remove(QLatin1Char('*')).toInt(&numeric);
             if (!numeric || number == 0)
                 continue;   // the header, and the current snapshot itself
 
-            const QString snapshotPath = QDir::cleanPath(QStringLiteral("%1/.snapshots/%2/snapshot%3")
-                                                             .arg(QDir::cleanPath(subvolume))
-                                                             .arg(number)
-                                                             .arg(relative.isEmpty()
-                                                                      ? QString()
-                                                                      : relative));
-            if (!QFileInfo::exists(snapshotPath))
+            const QString snapshotPath = snapshotItemPath(subvolume, itemPath, number);
+            if (snapshotPath.isEmpty() || !QFileInfo::exists(snapshotPath))
                 continue;
             rows << QStringLiteral("%1\t%2")
                         .arg(line, snapshotPath);
         }
     }
+    if (failed)
+        rows << QObject::tr("Snapshot query failed. Results may be incomplete.");
     return rows;
 }
 
@@ -1079,17 +1086,37 @@ QWidget *PropertiesDialog::buildPreviousVersionsTab()
         const QString snapshotPath = selected->data(Qt::UserRole).toString();
         if (snapshotPath.isEmpty())
             return;
-        const int answer = QMessageBox::question(
-            this, tr("Restore Previous Version"),
-            tr("Replace the current version of %1 with the snapshot in\n%2?")
-                .arg(m_item.name(), snapshotPath),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (answer != QMessageBox::Yes)
+        const QFileInfo saved(snapshotPath);
+        if (!saved.exists() || saved.isSymLink() || saved.isDir() != m_item.isDir()) {
+            QMessageBox::warning(this, tr("Restore Previous Version"),
+                                 tr("This snapshot is unavailable or has a different file type."));
             return;
-
+        }
+        QUrl destination = m_item.url();
+        KIO::JobFlags flags = KIO::DefaultFlags;
+        if (saved.isDir()) {
+            // Never merge an old tree into the live one or delete newer files.
+            const QString folder = QFileDialog::getExistingDirectory(
+                this, tr("Restore a copy into folder"), QFileInfo(m_item.localPath()).absolutePath());
+            if (folder.isEmpty())
+                return;
+            const QString copy = QDir(folder).filePath(tr("%1 (restored)").arg(m_item.name()));
+            if (QFileInfo::exists(copy)) {
+                QMessageBox::warning(this, tr("Restore Previous Version"),
+                                     tr("The restored folder already exists. Choose another location."));
+                return;
+            }
+            destination = QUrl::fromLocalFile(copy);
+        } else {
+            if (QMessageBox::question(this, tr("Restore Previous Version"),
+                    tr("Replace the current version of %1 with the snapshot in\n%2?")
+                        .arg(m_item.name(), snapshotPath),
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+                return;
+            flags = KIO::Overwrite;
+        }
         m_restoreVersion->setEnabled(false);
-        KIO::CopyJob *job = KIO::copy(
-            QUrl::fromLocalFile(snapshotPath), m_item.url(), KIO::Overwrite);
+        KIO::CopyJob *job = KIO::copyAs(QUrl::fromLocalFile(snapshotPath), destination, flags);
         connect(job, &KJob::result, this, [this, job] {
             m_restoreVersion->setEnabled(m_versionsList->currentItem() != nullptr);
             if (job->error()) {
@@ -1134,8 +1161,10 @@ QWidget *PropertiesDialog::buildPreviousVersionsTab()
         }
         for (const QString &entry : rows) {
             const QStringList parts = entry.split(QLatin1Char('\t'));
-            if (parts.size() != 2)
+            if (parts.size() != 2) {
+                m_versionsList->addItem(entry);
                 continue;
+            }
             auto *item = new QListWidgetItem(parts.first(), m_versionsList);
             item->setData(Qt::UserRole, parts.last());
         }

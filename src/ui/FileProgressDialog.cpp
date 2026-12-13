@@ -14,6 +14,8 @@
 #include <QLabel>
 #include <QMouseEvent>
 #include <QProgressBar>
+#include <QPainter>
+#include <algorithm>
 #include <QPushButton>
 #include <QTimer>
 #include <QToolButton>
@@ -276,6 +278,30 @@ QWidget *FileProgressDialog::buildDetails()
     addRow(3, tr("Time remaining:"), &m_detailRemainingTime);
     addRow(4, tr("Items remaining:"), &m_detailRemainingItems);
     addRow(5, tr("Speed:"), &m_detailSpeed);
+    auto *graph = new QLabel(panel);
+    graph->setFixedHeight(36);
+    graph->setAccessibleName(tr("Recent transfer speed"));
+    grid->addWidget(graph, 6, 0, 1, 2);
+    connect(m_job, &KJob::speed, graph,
+            [graph, samples = QList<unsigned long>{}](KJob *, unsigned long speed) mutable {
+        samples.append(speed);
+        if (samples.size() > 60)
+            samples.removeFirst();
+        if (!graph->isVisible())
+            return;
+        const int width = std::max(1, graph->width());
+        QPixmap image(width, graph->height());
+        image.fill(QColor(239, 248, 234));
+        QPainter painter(&image);
+        const double peak = std::max(1UL, *std::max_element(samples.cbegin(), samples.cend()));
+        for (int i = 0; i < samples.size(); ++i) {
+            const int x = (60 - samples.size() + i) * width / 60;
+            const int height = qRound(samples.at(i) / peak * image.height());
+            painter.fillRect(x, image.height() - height, (width + 59) / 60, height, QColor(89, 175, 61));
+        }
+        painter.end();
+        graph->setPixmap(image);
+    });
     grid->setColumnStretch(1, 1);
 
     return panel;

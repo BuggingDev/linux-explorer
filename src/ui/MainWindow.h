@@ -5,7 +5,6 @@
 #include "Settings.h"
 #include "ViewPosition.h"
 
-#include <QDBusAbstractAdaptor>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -60,21 +59,6 @@ class QWidget;
 namespace ControlPanel {
 class View;
 }
-
-// Answers a KWin scripting probe sent when a torn-off tab is let go, reporting
-// where the dragging window stands in the compositor's coordinates: a
-// Wayland client is never told that itself, and the cursor position a
-// drag in progress leaves behind is relative to the dragging window
-class DropAnchorAdaptor : public QDBusAbstractAdaptor {
-    Q_OBJECT
-    Q_CLASSINFO("D-Bus Interface", "org.explorer.DropAnchor")
-
-public:
-    explicit DropAnchorAdaptor(QObject *parent);
-
-public Q_SLOTS:
-    void report(const QString &token, const QString &xy);
-};
 
 // The Explorer window
 //
@@ -401,6 +385,7 @@ private:
         QList<QUrl> history;
         int historyIndex = -1;
         QMap<int, ViewPosition> positions;
+        std::optional<Settings::ViewMode> mode;
     };
 
     // The selected tab's live state is the window's own history and view, its
@@ -452,27 +437,12 @@ private:
     // open as a window of its own there
     void finishTearOff(const TabState &state, int originalIndex, bool loneTab,
                        const QPoint &stripOrigin,
-                       const std::optional<QPoint> &clientOrigin, const QPoint &grab);
+                       const QPoint &grab);
 
     // Puts a just-shown window where its tab was let go. Wayland clients
     // cannot place themselves, so on KWin this asks the compositor's
     // scripting to set the frame geometry after the map instead
-    void placeWindowAtDrop(MainWindow *window, const QPoint &dropPos,
-                           const QPoint &grab);
-
-    // This window's client corner in global coordinates, as KWin reports
-    // it through a scripting probe answered over D-Bus. A Wayland client
-    // is never told where it stands, and the cursor position a drag in
-    // progress leaves behind is relative to this window, so a torn-off
-    // tab's window can only be put where it was let go with this known.
-    // Empty when the compositor will not say
-    std::optional<QPoint> globalClientOrigin();
-
-    // Where the pointer stands globally, as KWin reports it a moment
-    // after it comes up: the cursor position a drag leaves behind stops
-    // following once the pointer leaves this window's surface, so this
-    // is the only exact word for where a tab was let go on the desktop
-    std::optional<QPoint> globalCursorPos();
+    void placeWindowAtDrop(MainWindow *window, const QPoint &grab);
 
     // Carries this window under the pointer until the button comes up, the hot
     // spot, in the window's own coordinates, staying under it. Dropped on

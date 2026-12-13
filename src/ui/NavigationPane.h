@@ -30,6 +30,7 @@ class NavigationPane : public QWidget {
     Q_OBJECT
 
 public:
+    void setShowHiddenFiles(bool show);
     explicit NavigationPane(QWidget *parent = nullptr);
     ~NavigationPane() override;
 
@@ -164,6 +165,8 @@ private:
 
     // Reopened after a rebuild, and kept across runs in Settings
     QSet<QUrl> m_expanded;
+    QSet<QUrl> m_savedExpanded;
+    bool m_showHidden = false;
     QTimer *m_expandSaveTimer = nullptr;
 
     // Scans in flight, so reexpanding a folder starts no duplicate

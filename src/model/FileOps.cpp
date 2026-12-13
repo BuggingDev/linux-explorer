@@ -30,6 +30,13 @@
 #include <QClipboard>
 #include <QDir>
 #include <QMimeData>
+#include <QMessageBox>
+#include <QSettings>
+#include <QSet>
+#include <QFileInfo>
+#include <KIO/Global>
+#include <QTimer>
+#include <QUuid>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QStringList>
@@ -158,11 +165,90 @@ void putOnClipboard(const QList<KFileItem> &items, bool cut)
 
 namespace FileOps {
 
+// Keep only long-running local transfers. Recovery always requires a new
+// confirmation and only copies, even when the original request was a move.
+static QSet<QString> activeTransfers;
+
+static void rememberTransfer(KIO::CopyJob *job)
+{
+    if (!job->destUrl().isLocalFile() || job->srcUrls().isEmpty()
+        || (job->operationMode() != KIO::CopyJob::Copy && job->operationMode() != KIO::CopyJob::Move))
+        return;
+    QStringList paths{job->destUrl().toLocalFile()};
+    for (const QUrl &url : job->srcUrls()) {
+        if (!url.isLocalFile())
+            return;
+        paths.append(url.toLocalFile());
+    }
+    auto *delay = new QTimer(job);
+    delay->setSingleShot(true);
+    QObject::connect(job, &KJob::result, delay, &QTimer::stop);
+    QObject::connect(delay, &QTimer::timeout, job, [job, paths] {
+        const QString key = QStringLiteral("InterruptedTransfers/") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        activeTransfers.insert(key);
+        QSettings().setValue(key, paths);
+        QObject::connect(job, &KJob::result, qApp, [key](KJob *finished) {
+            activeTransfers.remove(key);
+            if (!finished->error() || finished->error() == KJob::KilledJobError
+                || finished->error() == KIO::ERR_USER_CANCELED)
+                QSettings().remove(key);
+        });
+    });
+    delay->start(1000);
+}
+
+void recoverTransfers(QWidget *window)
+{
+    QSettings settings;
+    settings.beginGroup(QStringLiteral("InterruptedTransfers"));
+    bool found = false;
+    for (const QString &id : settings.childKeys()) {
+        if (activeTransfers.contains(settings.group() + QLatin1Char('/') + id))
+            continue;
+        QStringList paths = settings.value(id).toStringList();
+        if (paths.size() < 2)
+            continue;
+        const QString destination = paths.takeFirst();
+        if (!QDir::isAbsolutePath(destination))
+            continue;
+        found = true;
+        QMessageBox prompt(window);
+        prompt.setWindowTitle(translate("Interrupted transfer"));
+        prompt.setTextFormat(Qt::PlainText);
+        prompt.setText(translate("Copy the remaining sources to %1?").arg(destination));
+        prompt.setInformativeText(translate("Review the paths in Details. Existing files may prompt for conflicts. "
+                                            "Source files will be kept. Discard only removes this reminder."));
+        prompt.setDetailedText(paths.join(QLatin1Char('\n')));
+        prompt.setStandardButtons(QMessageBox::Retry | QMessageBox::Discard | QMessageBox::Cancel);
+        prompt.setDefaultButton(QMessageBox::Cancel);
+        const int choice = prompt.exec();
+        if (choice != QMessageBox::Retry && choice != QMessageBox::Discard)
+            break;
+        if (choice == QMessageBox::Retry) {
+            QList<QUrl> sources;
+            for (const QString &path : paths)
+                if (QDir::isAbsolutePath(path) && QFileInfo::exists(path))
+                    sources.append(QUrl::fromLocalFile(path));
+            if (sources.isEmpty() || !QDir(destination).exists()) {
+                QMessageBox::warning(window, translate("Interrupted transfer"),
+                                     translate("Source or destination unavailable. Reconnect the drive and retry."));
+                continue;
+            }
+            copy(sources, QUrl::fromLocalFile(destination), window);
+        }
+        settings.remove(id);
+    }
+    if (!found)
+        QMessageBox::information(window, translate("Interrupted transfers"),
+                                 translate("No interrupted local transfers found."));
+}
+
 void copy(const QList<QUrl> &sources, const QUrl &destination, QWidget *window)
 {
     if (sources.isEmpty())
         return;
     KIO::CopyJob *job = KIO::copy(sources, destination, KIO::HideProgressInfo);
+    rememberTransfer(job);
     job->setUiDelegate(delegateFor(window));
     reportFailures(job, window, translate("Error Copying File or Folder"),
                    translate("Cannot copy %1.").arg(nameOf(sources)));
@@ -176,6 +262,7 @@ void move(const QList<QUrl> &sources, const QUrl &destination, QWidget *window)
     if (sources.isEmpty())
         return;
     KIO::CopyJob *job = KIO::move(sources, destination, KIO::HideProgressInfo);
+    rememberTransfer(job);
     job->setUiDelegate(delegateFor(window));
     reportFailures(job, window, translate("Error Moving File or Folder"),
                    translate("Cannot move %1.").arg(nameOf(sources)));
@@ -623,6 +710,7 @@ void dropOn(QDropEvent *event, const QUrl &destination, QWidget *window)
     // starts is what lets the dialog show a real percentage
     QObject::connect(job, &KIO::DropJob::copyJobStarted, window,
                      [window](KIO::CopyJob *copyJob) {
+        rememberTransfer(copyJob);
         showProgress(copyJob, window,
                      parentPath(copyJob->srcUrls()),
                      copyJob->destUrl().toDisplayString(QUrl::PreferLocalFile));
